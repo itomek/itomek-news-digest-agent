@@ -41,7 +41,7 @@ export function createIncidentStore({projectUrl,serviceKey},fetcher=fetch){
   try{for(;;){const {done,value}=await reader.read();if(signal.aborted)throw Error('Notification aborted');if(done)break;size+=value.byteLength;if(size>4096)throw Error('Notification response too large');chunks.push(value);}}finally{signal.removeEventListener('abort',cancel);cancel();}
   const bytes=new Uint8Array(size);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length;}return JSON.parse(new TextDecoder().decode(bytes));
  };
- return {observeBatch:(observations,context)=>rpc('observe_batch',{p_observations:observations},context),claim:context=>rpc('claim',{},context),ack:(id,token,status,context)=>rpc('ack',{p_id:id,p_token:token,p_status:status},context)};
+ return {observeBatch:(observations,context)=>rpc('observe_batch',{p_observations:observations},context),claim:context=>rpc('claim',{p_include_summary:true},context),ack:(id,token,status,context)=>rpc('ack',{p_id:id,p_token:token,p_status:status},context)};
 }
 export function createIncidentNotifier({store,send,configured=()=>true,budgetMs=10000}){
  return async report=>{
@@ -52,12 +52,33 @@ export function createIncidentNotifier({store,send,configured=()=>true,budgetMs=
   const operation=(async()=>{try{
    check();await store.observeBatch(observationsFromReport(report),context);check();
    if(!configured())return {status:'unconfigured'};
+   const rank={suppressed:0,sent:1,failed:2,timeout:3};
+   const combine=next=>{if(rank[next]>rank[status])status=next;};
+   const sendAndAck=async(input,claims)=>{
+    check();let response;try{response=await send(input,context);}catch{response={status:'failed'};}
+    check();
+    const result=['sent','failed','timeout'].includes(response?.status)?response.status:'failed';
+    combine(result);
+    for(const incident of claims){
+     check();
+     if(await store.ack(incident.id,incident.token,result,context)===false)combine('failed');
+    }
+   };
+   const routine=[],groups=new Map();
    for(let i=0;i<12;i++){
     check();const incident=await store.claim(context);check();if(!incident)break;
-    let delivery;try{delivery=await send({incident},context);}catch{delivery={status:'failed'};}
-    check();status=['sent','failed','timeout'].includes(delivery?.status)?delivery.status:'failed';
-    await store.ack(incident.id,incident.token,status,context);
+    if(incident.delivery==='urgent')await sendAndAck({incident},[incident]);
+    else if(incident.delivery==='summary'){
+     routine.push(incident);
+     const key=incident.domain+':'+incident.class;
+     const group=groups.get(key)??{domain:incident.domain,class:incident.class,count:0};
+     group.count++;groups.set(key,group);
+    }else{
+     // Refuse unknown delivery categories rather than paging each row.
+     combine('failed');break;
+    }
    }
+   if(routine.length)await sendAndAck({incidentSummary:[...groups.values()]},routine);
    return {status};
   }catch{return {status:expired?'timeout':'failed'};}})();
   try{return await Promise.race([operation,new Promise(resolve=>{timer=setTimeout(()=>{expired=true;controller.abort();resolve({status:'timeout'});},Math.max(1,Math.min(10000,budgetMs)));})]);}finally{clearTimeout(timer);}

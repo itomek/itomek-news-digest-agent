@@ -1,55 +1,96 @@
 import {PGlite} from '@electric-sql/pglite';
 import fs from 'node:fs/promises';
 import assert from 'node:assert/strict';
+import {createIncidentNotifier} from '../supabase/functions/news-agent/notification-incidents.mjs';
+
 const db=new PGlite();
 await db.exec('create role anon;create role authenticated;create role service_role;');
 const path=new URL('../supabase/functions/news-agent/sql/notification-incidents.sql',import.meta.url);
-assert.equal(await fs.access(path).then(()=>true,()=>false),true,'durable incident SQL must exist');
 await db.exec(await fs.readFile(path,'utf8'));
-const observe=(entity='one',classes=['source_network'])=>db.query('select warpcore_notification_observe($1,$2,$3,$4::jsonb,$5::jsonb) as value',['source',entity,'a'.repeat(64),JSON.stringify(classes),JSON.stringify(classes.length?[]:['source_network','source_timeout'])]);
-const claim=async()=> (await db.query('select warpcore_notification_claim() as value')).rows[0].value;
-const ack=async(c,status='sent')=>(await db.query('select warpcore_notification_ack($1,$2,$3) as ok',[c.id,c.token,status])).rows[0].ok;
-await observe();const first=await claim();assert.equal(first.event,'opened');assert.equal(await claim(),null,'concurrent worker cannot claim');
-assert.equal(await ack(first),true);assert.equal(await ack(first),false,'fenced acknowledgment');await observe();assert.equal(await claim(),null,'cross invocation dedup');
-await observe('two');assert.equal((await claim()).entity,'two');await observe('one',['source_timeout']);assert.equal((await claim()).class,'source_timeout','new class alerts');
-await observe('one',[]);const recovered=await claim();assert.equal(recovered.event,'recovered');await ack(recovered);await ack(await claim());await observe('one',[]);assert.equal(await claim(),null);
-await observe();const renewed=await claim();assert.equal(renewed.event,'opened');assert.equal(await ack(renewed,'timeout'),true);assert.equal(await claim(),null,'uncertainty has backoff');
-await db.exec("update warpcore_private.notification_incidents set next_attempt_at=now()-interval '1 second', claim_until=null where entity='one' and class='source_network'");assert.equal((await claim()).event,'opened');
-await db.exec("update warpcore_private.notification_incidents set claim_until=null,next_attempt_at=now()-interval '1 second',last_sent_at=now()-interval '25 hours',event='reminder' where entity='two'");assert.equal((await claim()).event,'reminder');
-for(const role of ['anon','authenticated']){await db.exec('set role '+role);await assert.rejects(()=>db.query('select warpcore_notification_claim()'));await assert.rejects(()=>db.query('select * from warpcore_private.notification_incidents'));await db.exec('reset role');}
-await assert.rejects(()=>observe('one',['private body']));
-// Real JS normalization and fresh notifier instances exercise the database contract.
-const {createIncidentNotifier}=await import('../supabase/functions/news-agent/notification-incidents.mjs');
-await db.exec('truncate warpcore_private.notification_incidents');
-const store={
- observeBatch:rows=>db.query('select warpcore_notification_observe_batch($1::jsonb)',[JSON.stringify(rows)]),
- claim,
- ack,
-};
-// Adapter uses the same scalar claim acknowledgment as PostgREST.
-store.ack=(id,token,status)=>ack({id,token},status);
+const query=async(sql,parameters=[]) => (await db.query(sql,parameters)).rows;
+const claim=async()=> (await query('select warpcore_notification_claim(true) as value'))[0].value;
+const legacyClaim=async()=> (await query('select warpcore_notification_claim() as value'))[0].value;
+const ack=async(id,token,status)=>(await query('select warpcore_notification_ack($1,$2,$3) as ok',[id,token,status]))[0].ok;
+const store={observeBatch:rows=>query('select warpcore_notification_observe_batch($1::jsonb)',[JSON.stringify(rows)]),claim,ack};
 const mails=[];
-const fresh=()=>createIncidentNotifier({store,send:async input=>{mails.push(input.incident);return {status:'sent'};}});
-const report=classes=>({sourceObservations:[{id:'rss:one',generation:'a'.repeat(64),sourceGeneration:1,classes,resolved:['source_http_error','source_network','source_timeout']}]});
-assert.equal((await fresh()(report(['source_http_429']))).status,'sent');
-assert.equal((await fresh()(report(['source_http_500']))).status,'suppressed','transport HTTP family deduplicated across instances');
-assert.equal((await fresh()({})).status,'suppressed','missing observation does not recover');
-await fresh()(report([]));assert.equal(mails.at(-1).event,'recovered');
-await fresh()(report([]));assert.equal(mails.length,2,'exactly one recovery');
-await fresh()(report(['source_network']));assert.equal(mails.at(-1).event,'opened');
-await db.exec("update warpcore_private.notification_incidents set next_attempt_at=now()-interval '1 second' where active");
-await fresh()(report(['source_network']));assert.equal(mails.at(-1).event,'reminder');
-await fresh()({steps:[{mode:'verification',jobId:'job-one',reason:'history_lock_contention'},{mode:'verification',jobId:'job-two',reason:'verification_post_unpublishable'}]});
-assert.equal(mails.filter(x=>x.domain==='verification').length,2,'distinct items/classes alert immediately');
-await fresh()({steps:[{mode:'verification',reason:'claim_unavailable'}]});assert.equal(mails.at(-1).domain,'worker');
-await db.exec('truncate warpcore_private.notification_incidents');
-let batches=0;const batchedStore={...store,observeBatch:async rows=>{batches++;return store.observeBatch(rows);}};
-const batchNotify=createIncidentNotifier({store:batchedStore,send:async()=>({status:'sent'})});
-await batchNotify({sourceObservations:Array.from({length:55},(_,n)=>({id:'rss:roster-'+n,generation:'a'.repeat(64),sourceGeneration:1,classes:['source_network']}))});
-assert.equal(batches,1);assert.equal((await db.query('select count(*)::int n from warpcore_private.notification_incidents')).rows[0].n,55,'full roster persisted atomically before claims');
-await db.exec('truncate warpcore_private.notification_incidents');
-const sameSource=(hash,generation)=>({sourceObservations:[{id:'rss:restored',generation:hash.repeat(64),sourceGeneration:generation,classes:['source_network']}]});
-const before=mails.length;await fresh()(sameSource('a',1));await fresh()(sameSource('b',2));await fresh()(sameSource('a',3));assert.equal(mails.length-before,3,'A to B to A remains three persisted configuration generations');
-await db.exec("update warpcore_private.notification_incidents set active=false,recovered_at=now()-interval '91 days',next_attempt_at=now(),last_sent_at=null where configuration like '1:%'");
-await fresh()(sameSource('a',3));assert.equal((await db.query('select count(*)::int n from warpcore_private.notification_incidents')).rows[0].n,2,'old resolved unsent notifications expire without SMTP');
-await db.close();console.log('PASS notification incidents lifecycle and private grants');
+const fresh=(status='sent')=>createIncidentNotifier({store,send:async input=>{mails.push(input);return {status};}});
+const src=(classes,id='rss:one',hash='a',generation=1)=>({id,generation:hash.repeat(64),sourceGeneration:generation,classes,resolved:['source_http_error','source_network','source_timeout']});
+const step=(jobId,reason,status='deferred')=>({mode:'verification',jobId,reason,status});
+const state=(entity)=>query('select * from warpcore_private.notification_incidents where entity=$1 order by id',[entity]);
+const age=entity=>query("update warpcore_private.notification_incidents set first_observed_at=now()-interval '65 minutes',last_observed_at=now()-interval '65 minutes',next_attempt_at=now() where entity=$1",[entity]);
+const due=entity=>query("update warpcore_private.notification_incidents set next_attempt_at=now()-interval '1 second',claim_until=null where entity=$1",[entity]);
+try{
+  // Three separate invocations see fail, recover, fail. No open/recovery mail or false sent record.
+  await fresh()({sourceObservations:[src(['source_http_429'])]});
+  await fresh()({sourceObservations:[src([])]});
+  await fresh()({sourceObservations:[src(['source_http_500'])]});
+  assert.equal(mails.length,0,'a recovered source flap never emails');
+  const [flap]=await state('rss:one');
+  assert.equal(flap.generation,2);
+  assert.equal(flap.class,'source_http_error');
+  assert.equal(flap.last_sent_at,null);
+  await age('rss:one');
+  assert.equal((await fresh()({})).status,'suppressed','age alone cannot qualify a single observation');
+  await fresh()({sourceObservations:[src(['source_http_500'])]});
+  assert.deepEqual(mails.pop(),{incidentSummary:[{domain:'source',class:'source_http_error',count:1}]});
+  assert.equal((await state('rss:one'))[0].last_sent_at!==null,true);
+  await due('rss:one');
+  await fresh()({sourceObservations:[src(['source_http_429'])]});
+  await fresh()({sourceObservations:[src([])]});
+  assert.equal(mails.length,0,'no routine reminder or recovery mail');
+
+  const two=[step('job-a','history_lock_contention'),step('job-b','history_lock_contention'),step('job-editorial','verification_post_unpublishable')];
+  assert.equal((await fresh()({steps:two})).status,'suppressed','ordinary deferral/editorial skip is not an immediate page');
+  await Promise.all(two.map(s=>age(s.jobId)));
+  await fresh()({error:'hosted_agent_unavailable',steps:[...two,
+    step('job-spend-a','paid_outcome_unknown','uncertain'),step('job-spend-b','paid_outcome_unknown','uncertain'),
+    step('job-publish','finish_unconfirmed','uncertain')]});
+  assert.deepEqual(mails.map(m=>m.incident?.class??'summary'),['finish_unconfirmed','hosted_agent_unavailable','summary'],'immediate worker/publishing uncertainty outranks aged routine items');
+  assert.deepEqual(mails.at(-1).incidentSummary,[
+    {domain:'verification',class:'paid_outcome_unknown',count:2},
+    {domain:'verification',class:'history_lock_contention',count:2},
+  ]);
+  assert.equal((await state('job-editorial'))[0].active,true,'expected skip kept in durable ledger');
+  assert.equal((await state('job-editorial'))[0].last_sent_at,null);
+  await due('job-a');await due('job-publish');
+  await fresh()({});
+  assert.equal(mails.length,3,'no per-job reminder even after a due timestamp');
+  await fresh()({workerObservations:[{entity:'hosted-agent',resolved:['hosted_agent_unavailable']}]});
+  assert.equal(mails.at(-1).incident.event,'recovered','confirmed worker opening can produce a recovery');
+
+  await fresh('timeout')({steps:[step('job-unknown','paid_outcome_unknown','uncertain')]});
+  const [uncertain]=await state('job-unknown');
+  assert.equal(uncertain.last_sent_at,null,'uncertain SMTP never records a send');
+  assert.equal(await claim(),null,'uncertainty has backoff');
+  await due('job-unknown');
+  assert.equal(await legacyClaim(),null,'old Edge revisions cannot drain the new summary backlog');
+  const first=await claim();assert.equal(first.delivery,'summary');
+  assert.equal(await claim(),null,'same row cannot be reserved twice');
+  assert.equal(await ack(first.id,first.token,'sent'),true);
+  assert.equal(await ack(first.id,first.token,'sent'),false,'stale acknowledgment cannot mutate the row');
+  await store.observeBatch([{domain:'worker',entity:'discovery',configuration:'v1',classes:['claim_unavailable'],resolved:[]}]);
+  const legacyUrgent=await legacyClaim();assert.equal(legacyUrgent.delivery,'urgent');
+  assert.equal(await claim(),null,'old and new Edge routes share the urgent claim fence');
+  assert.equal(await ack(legacyUrgent.id,legacyUrgent.token,'sent'),true);
+
+  for(const role of ['anon','authenticated']){
+    await db.exec('set role '+role);
+    await assert.rejects(()=>query('select warpcore_notification_claim()'));
+    await assert.rejects(()=>query('select warpcore_notification_claim(true)'));
+    await assert.rejects(()=>query('select * from warpcore_private.notification_incidents'));
+    await db.exec('reset role');
+  }
+  await assert.rejects(()=>store.observeBatch([{domain:'source',entity:'rss:one',configuration:'test',classes:['private body'],resolved:[]}]));
+  let batches=0;const roster=createIncidentNotifier({store:{...store,observeBatch:async rows=>{batches++;return store.observeBatch(rows);}},send:async()=>assert.fail('single flaps should not send')});
+  await roster({sourceObservations:Array.from({length:55},(_,n)=>src(['source_network'],'rss:roster-'+n))});
+  assert.equal(batches,1);
+  assert.equal((await query("select count(*)::int n from warpcore_private.notification_incidents where entity like 'rss:roster-%'"))[0].n,55);
+  await fresh()({sourceObservations:[src(['source_network'],'rss:restored','a',1)]});
+  await fresh()({sourceObservations:[src(['source_network'],'rss:restored','b',2)]});
+  await fresh()({sourceObservations:[src(['source_network'],'rss:restored','a',3)]});
+  assert.equal((await state('rss:restored')).length,3,'configuration generations remain separate');
+  await db.exec("update warpcore_private.notification_incidents set active=false,recovered_at=now()-interval '91 days' where entity='rss:restored' and configuration like '1:%'");
+  await fresh()({sourceObservations:[src(['source_network'],'rss:restored','a',3)]});
+  assert.equal((await state('rss:restored')).length,2,'resolved unsent notifications still expire without SMTP');
+  console.log('PASS notification persistence, priority, grouped delivery, and private grants');
+} finally {await db.close();}

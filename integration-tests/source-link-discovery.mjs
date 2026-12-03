@@ -19,14 +19,14 @@ async function seed(...stories){
 }
 const read=async()=>q('select story_key,state,record_payload,approved_at,record_key,content_hash from public.warpcore_publications order by story_key');
 async function review(stories,{changeHistory,skip=[],enabled=true,articleFetcher}={}){
- const runId=await seed(...stories);let requests=0,historyHash;
+ const runId=await seed(...stories);let requests=0,historyHash,coverage;
  const invoke=()=>runPagedShadowInvocation({runId,config:{...cfg,allowedSourceHosts:['example.com']},articleFetcher,fetchPage:async({cursor})=>cursor?[]:stories,query:(sql,args)=>db.query(sql.replace(/shadow_agent\.(paged_link_[a-z]+)/,'public.warpcore_shadow_$1'),args).catch(error=>{console.error(sql,error.message);throw error;}),fetcher:async(_url,{body})=>{
   requests++;
   assert.ok(!body.includes('The publisher opened access'));
   const transmitted=JSON.parse(body);
   const {priorCoverage,candidates}=JSON.parse(transmitted.messages[1].content);
   assert.equal(Object.hasOwn(transmitted.provider,'max_price'),!enabled,'Reservation hash uses the actual wire form');
-  if(enabled){assert.ok(Array.isArray(priorCoverage.entries));historyHash=priorCoverage.snapshotHash;}
+  if(enabled){assert.ok(Array.isArray(priorCoverage.entries));historyHash=priorCoverage.snapshotHash;coverage=priorCoverage;}
   else assert.equal(priorCoverage,undefined);
   const h=createHash('sha256').update(body).digest('hex');
   assert.equal((await q("select status from shadow_agent.attempts where request_hash=$1",[h]))[0]?.status,'dispatched');
@@ -35,7 +35,7 @@ async function review(stories,{changeHistory,skip=[],enabled=true,articleFetcher
  }},{pageSteps:2,reviewBatchSize:16,releaseLeaseOnSuccess:true,sourceLinkSelection:enabled});
  await invoke();const result=await invoke();
  assert.equal(result.state.reviewedCount,stories.length);assert.equal(requests,1);
- return {runId,historyHash};
+ return {runId,historyHash,coverage,invoke};
 }
 try{
  await db.exec('create role anon;create role authenticated;create role service_role bypassrls;');
@@ -48,6 +48,7 @@ try{
  insert into shadow_agent.budgets(day,limit_credits) values((now() at time zone 'utc')::date,5);`);
  await load('../supabase/migrations/20261123172000_warpcore_one_pass_headlines.sql');
  await load('../supabase/migrations/20261123193500_warpcore_optional_article_excerpt.sql');
+ await load('../supabase/migrations/20261203003000_warpcore_bounded_prior_coverage.sql');
  const first=make(1,'新 Release from the publisher\nThis description must not appear.'),unwanted=make(2,'Unrelated copy');
  const {runId,historyHash}=await review([first,unwanted],{skip:[unwanted.id]});
  const [post]=await read();assert.equal(post.story_key,first.id);assert.equal(post.state,'prepared');assert.ok(post.approved_at);
@@ -93,6 +94,45 @@ try{
  assert.equal(queued[1].record_payload.text,'Independent release B\n\n'+nextB.sourceUrl);
  assert.equal(new Set(queued.map(row=>row.record_key)).size,2,'Same hash prefix and batch cannot collide');
 
+ // Over the old 100k threshold, with astral UTF-8 and escaped JSON payloads.
+ // The first story is older than all of these and must not enter the prompt.
+ await q('update public.warpcore_publications set prepared_at=$1 where story_key=$2',['2025-01-01',first.id]);
+ await q('update public.warpcore_publications set prepared_at=$1 where story_key=any($2::text[])',['2026-02-01',[nextA.id,nextB.id]]);
+ const filler=Array.from({length:384},(_,i)=>make(1000+i,'🦷'.repeat(110)+String.fromCharCode(34,92).repeat(110)+' Headline '+i));
+ await seed(...filler);
+ await q(`insert into public.warpcore_publications(account_did,story_key,state,record_payload,record_key,content_hash,prepared_at)
+ select $1,s,'published','{}'::jsonb,right(s,13),s,'2026-01-01'::timestamptz
+ from unnest($2::text[]) s`,[account,filler.map(c=>c.id)]);
+ const [{bytes}]=await q(`select octet_length(jsonb_agg(jsonb_build_object('storyKey',item->>'storyKey',
+  'headline',item->'candidateContext'->0->>'text','url',item->'candidateContext'->0->>'url'))::text) as bytes
+ from agent_verification.history_rows()`);
+ assert.ok(bytes>100000,'fixture must exceed the rejected SQL projection size');
+ const [{digest}]=await q('select agent_verification.history_hash() as digest');
+ const oldDuplicate=await review([make(9,'Reused original URL under a new headline',first.sourceUrl)]);
+ const window=oldDuplicate.coverage;
+ assert.equal(window.snapshotHash,digest);
+ assert.equal(window.coverageMode,'recent-bounded-v1');
+ assert.equal(window.complete,false);
+ assert.equal(window.totalCount,387);
+ assert.equal(window.includedCount,window.entries.length);
+ assert.ok(window.includedCount>2&&window.includedCount<128,'wire ceiling must leave real prompt headroom');
+ assert.equal(window.omittedCount,window.totalCount-window.includedCount);
+ assert.ok(new TextEncoder().encode(JSON.stringify(JSON.stringify(window.entries))).byteLength<=48000);
+ assert.deepEqual(window.entries.slice(0,4).map(c=>c.storyKey),[nextA.id,nextB.id,filler[0].id,filler[1].id],'newest first, stable key tie break');
+ assert.ok(!window.entries.some(c=>c.storyKey===first.id||c.url===first.sourceUrl));
+ assert.equal((await q('select relay_count from shadow_agent.source_link_reviews where run_id=$1',[oldDuplicate.runId]))[0].relay_count,0,'full-history exact URL admission must reject an omitted duplicate');
+ const changed=await review([make(10,'Fresh candidate with old history drift')],{changeHistory:()=>q("update public.warpcore_candidates set text='Corrected omitted evidence' where story_key=$1",[first.id])});
+ assert.deepEqual(changed.coverage.entries,window.entries,'omitted history change does not touch prompt entries');
+ assert.equal((await q('select current_at_commit from shadow_agent.source_link_reviews where run_id=$1',[changed.runId]))[0].current_at_commit,false);
+ assert.ok(!(await read()).some(row=>row.story_key===key(10)),'full snapshot drift suppresses admission');
+ // Preserve the existing dispatch fence. A fresh invocation after completion
+ // cannot create an additional reserved/dispatched attempt for this review.
+ await oldDuplicate.invoke();
+ assert.equal((await q('select count(*)::int n from shadow_agent.attempts where run_id=$1',[oldDuplicate.runId]))[0].n,1);
+ const distinct=make(11,'New independent release beyond the old history limit');
+ await review([distinct]);
+ assert.equal((await read()).find(row=>row.story_key===distinct.id)?.state,'prepared');
+
  await db.exec('set role anon');await assert.rejects(()=>q('select public.warpcore_shadow_paged_link_history($1,null,0)',[runId]),/permission/);
- console.log('PASS one-pass selection to existing prepared queue, exact headline and link, skip/duplicate/stale/legacy/roles, no verify receipt or send');
+ console.log('PASS source-link selection and bounded over-limit history; exact omitted-URL dedup, full hash drift, one attempt, unchanged guarded sender');
 }finally{await db.close();}

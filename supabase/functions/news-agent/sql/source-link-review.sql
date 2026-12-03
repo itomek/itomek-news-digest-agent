@@ -18,7 +18,7 @@ revoke all on shadow_agent.source_link_reviews from public,anon,authenticated,se
 
 create function public.warpcore_shadow_paged_link_history(p_run uuid,p_lease uuid,p_revision bigint)
 returns jsonb language plpgsql security definer set search_path='' as $fn$
-declare r shadow_agent.runs; entries jsonb; digest text; total bigint; usable bigint; slots integer;
+declare r shadow_agent.runs; entries jsonb; digest text; total bigint; included bigint; slots integer;
  prepared_at timestamptz:=date_trunc('milliseconds',clock_timestamp());
 begin
  r:=shadow_agent.paged_lock(p_run,p_lease,p_revision,'review');
@@ -30,22 +30,38 @@ begin
   union select story_key from public.warpcore_publications where state in ('prepared','sending','uncertain','manual_review')
  ) occupied;
  with history as (
-  select h.key,h.item,jsonb_build_object('storyKey',h.item->>'storyKey',
-   'headline',coalesce(nullif(btrim(split_part(c.entry->>'text',chr(10),1)),''),left(nullif(btrim(split_part(h.item->'record'->>'text',chr(10),1)),''),800)),
+  select h.key,coalesce(h.item->>'preparedAt',h.item->>'createdAt')::timestamptz as recorded_at,
+   jsonb_build_object('storyKey',h.item->>'storyKey',
+   'headline',left(coalesce(nullif(btrim(split_part(c.entry->>'text',chr(10),1)),''),nullif(btrim(split_part(h.item->'record'->>'text',chr(10),1)),'')),400),
    'url',c.entry->>'url') as projected
   from agent_verification.history_rows() h left join lateral (
    select x as entry from jsonb_array_elements(h.item->'candidateContext') with ordinality e(x,n)
-   where x->>'url' ~ '^https://[^/@[:space:]]+([/?#]|$)' order by e.n limit 1
+   where x->>'url' ~ '^https://[^/@[:space:]#:]+([/?#]|$)' and x->>'url' !~ '[[:space:][:cntrl:]]'
+    and length(x->>'url')<=2048 order by e.n limit 1
   ) c on true
+ ), recent as (
+  select key,recorded_at,projected
+  from history where projected->>'headline' is not null and projected->>'url' is not null
+  order by recorded_at desc nulls last,key collate "C" limit 128
+ ), measured as (
+  -- Bound UTF-8 bytes after the user-content JSON is escaped into the request.
+  -- Measuring each row as a JSON string in its own array conservatively counts
+  -- separators, quotes and spaces. Always retain a prefix of the newest rows.
+  select *,sum(octet_length(jsonb_build_array(projected::text)::text))
+   over(order by recorded_at desc nulls last,key collate "C" rows unbounded preceding) as wire_bytes
+  from recent
  )
- select count(*),count(*) filter(where projected->>'headline' is not null and projected->>'url' is not null),
-  coalesce(jsonb_agg(projected order by key),'[]'::jsonb) into total,usable,entries from history;
- if total<>usable or octet_length(entries::text)>100000 then raise exception 'Source-link history incomplete or too large';end if;
+ select (select count(*) from history),count(*),
+  coalesce(jsonb_agg(projected order by recorded_at desc nulls last,key collate "C"),'[]'::jsonb)
+ into total,included,entries from measured where wire_bytes<=47998;
  insert into shadow_agent.source_link_reviews as previous(run_id,revision,lease,history_hash,prepared_at,slots)
  values(p_run,p_revision+1,p_lease,digest,prepared_at,slots)
  on conflict(run_id,revision) do update set lease=excluded.lease,history_hash=excluded.history_hash,prepared_at=excluded.prepared_at,slots=excluded.slots where previous.attempt_id is null;
  if not found then raise exception 'History already reserved';end if;
- return jsonb_build_object('snapshotHash',digest,'complete',true,'entries',entries,'slots',slots,'preparedAt',to_char(prepared_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'));
+ -- The window is advisory; digest still binds the entire durable history.
+ return jsonb_build_object('snapshotHash',digest,'snapshotComplete',true,
+  'coverageMode','recent-bounded-v1','totalCount',total,'includedCount',included,'omittedCount',total-included,
+  'complete',total=included,'entries',entries,'slots',slots,'preparedAt',to_char(prepared_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'));
 end $fn$;
 
 create function public.warpcore_shadow_paged_link_reserve(p_run uuid,p_lease uuid,p_revision bigint,p_hash text,p_max numeric,p_history text)

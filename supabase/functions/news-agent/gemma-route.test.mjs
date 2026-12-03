@@ -19,7 +19,7 @@ test('Gemma refuses control drift before POST and retains billed invalid respons
  }
 });
 test('one-pass headline review uses the pinned route without a stale unit-price filter',async()=>{
- const r=buildReviewRequest([{id:'c1',discoveryText:'A new inference capability.',sourceUrl:'https://ir.amd.com/release'}],{model,allowedModels:[model],maxOutputTokens:4096,requestProfile:requestProfileForModel(model)},{sourceLinkHistory:{snapshotHash:'a'.repeat(64),complete:true,entries:[]}});
+ const r=buildReviewRequest([{id:'c1',discoveryText:'A new inference capability.',sourceUrl:'https://ir.amd.com/release'}],{model,allowedModels:[model],maxOutputTokens:4096,requestProfile:requestProfileForModel(model)},{sourceLinkHistory:{snapshotHash:'a'.repeat(64),complete:true,totalCount:0,includedCount:0,omittedCount:0,snapshotComplete:true,coverageMode:'recent-bounded-v1',entries:[]}});
  const out=await reviewWithOpenRouter(r,{...cfg(),onePassHeadlines:true},async(_url,{body})=>{
   const actual=JSON.parse(body).provider;
   assert.equal(Object.hasOwn(actual,'max_price'),false);

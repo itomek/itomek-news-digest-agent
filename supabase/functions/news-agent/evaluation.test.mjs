@@ -174,10 +174,10 @@ test('undefined precision or recall is null rather than a perfect quality score'
 test('one-pass source selection puts public history into the existing relevance request',()=>{
  const opts={model:'test/model',allowedModels:['test/model'],maxOutputTokens:2000};
  const entries=[{storyKey:'a'.repeat(64),headline:'Same launch, different publisher',url:'https://example.com/launch',privateMarker:'DO NOT SEND'}];
- const history={snapshotHash:'b'.repeat(64),complete:true,entries};
+ const history={snapshotHash:'b'.repeat(64),complete:false,totalCount:3,includedCount:1,omittedCount:2,snapshotComplete:true,coverageMode:'recent-bounded-v1',entries};
  const request=buildReviewRequest(cases,opts,{sourceLinkHistory:history});
  const input=JSON.parse(request.messages[1].content);
- assert.deepEqual(input.priorCoverage,{snapshotHash:history.snapshotHash,entries:[{storyKey:entries[0].storyKey,headline:entries[0].headline,url:entries[0].url}]});
+ assert.deepEqual(input.priorCoverage,{snapshotHash:history.snapshotHash,coverageMode:history.coverageMode,totalCount:3,includedCount:1,omittedCount:2,complete:false,entries:[{storyKey:entries[0].storyKey,headline:entries[0].headline,url:entries[0].url}]});
  assert.match(request.messages[0].content,/skip.*same event/i);
  assert.match(request.messages[0].content,/no article fetch or fact check/i);
  assert.equal(JSON.stringify(request).includes('DO NOT SEND'),false);
@@ -185,8 +185,17 @@ test('one-pass source selection puts public history into the existing relevance 
 });
 test('one-pass selection refuses incomplete history and non-public links',()=>{
  const opts={model:'test/model',allowedModels:['test/model'],maxOutputTokens:2000};
- const h={snapshotHash:'b'.repeat(64),complete:true,entries:[]};
- for(const bad of [null,{...h,complete:false},{...h,snapshotHash:'wrong'},{...h,entries:[{storyKey:'c'.repeat(64),headline:'Example',url:'https://user:password@example.com/restricted'}]}]){
+ const h={snapshotHash:'b'.repeat(64),complete:true,totalCount:0,includedCount:0,omittedCount:0,snapshotComplete:true,coverageMode:'recent-bounded-v1',entries:[]};
+ for(const bad of [null,{...h,complete:false},{...h,snapshotComplete:false},{...h,omittedCount:1},{...h,totalCount:1},{...h,snapshotHash:'wrong'},{...h,totalCount:1,includedCount:1,entries:[{storyKey:'c'.repeat(64),headline:'Example',url:'https://user:password@example.com/restricted'}]}]){
   assert.throws(()=>buildReviewRequest(cases,opts,{sourceLinkHistory:bad}),/history/i);
  }
+});
+
+test('prior coverage is independently bounded by UTF-8 and escaped wire size',()=>{
+ const opts={model:'test/model',allowedModels:['test/model'],maxOutputTokens:2000};
+ const entries=Array.from({length:128},(_,i)=>({storyKey:i.toString(16).padStart(64,'0'),headline:'🦷'.repeat(200)+String.fromCharCode(34,92).repeat(150),url:'https://example.com/'+i}));
+ const h={snapshotHash:'b'.repeat(64),snapshotComplete:true,coverageMode:'recent-bounded-v1',complete:true,totalCount:128,includedCount:128,omittedCount:0,entries};
+ assert.throws(()=>buildReviewRequest(cases,opts,{sourceLinkHistory:h}),/history wire limit/);
+ const overRows={...h,totalCount:129,includedCount:129,entries:Array(129).fill(entries[0])};
+ assert.throws(()=>buildReviewRequest(cases,opts,{sourceLinkHistory:overRows}),/bounded source-link history/);
 });

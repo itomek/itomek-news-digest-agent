@@ -101,7 +101,7 @@ export async function runPagedShadowInvocation({runId,config={},query,fetcher,fe
    const preview=projectCandidates(await call('paged_preview',[runId,lease,state.revision,reviewBatchSize]),null);
    if(preview.length>Math.min(reviewBatchSize,remaining)||(remaining===0?preview.length!==0:preview.length===0))throw Error('Incomplete review preview');
    const history=sourceLinkSelection&&preview.length?await call('paged_link_history',[runId,lease,state.revision]):undefined;
-   if(sourceLinkSelection&&preview.length&&(!history||history.complete!==true||!key.test(history.snapshotHash??'')||!integer(history.slots,0,5)||typeof history.preparedAt!=='string'||!Number.isFinite(Date.parse(history.preparedAt))))throw Error('Complete reviewed history unavailable');
+   if(sourceLinkSelection&&preview.length&&(!history||history.snapshotComplete!==true||!key.test(history.snapshotHash??'')||!integer(history.slots,0,5)||typeof history.preparedAt!=='string'||!Number.isFinite(Date.parse(history.preparedAt))))throw Error('Bound source-link history unavailable');
    const buildRequest=batch=>buildReviewRequest(batch,cfg,{sourceLinkHistory:history});
    const wireOptions={onePassHeadlines:history!==undefined&&approvedRuntimeModel(cfg.model)!==undefined};
    // Fit exact serialized HTTP bytes before freezing any batch or reserving credit.

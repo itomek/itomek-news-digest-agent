@@ -56,11 +56,25 @@ test('refreshed HN and Bluesky heads do not report stale head alerts',async()=>{
   const response=await h.handle(req(),{WARPCORE_CRON_TOKEN:token,NEWS_SOURCE_CONFIG:JSON.stringify([{id:'source',adapter}])},{[adapter]:{collectPage:async()=>({...page([]),complete:false,cursor:{page:2},coverageGap:adapter==='hn',gapReason:'finite_top_story_snapshot'})}},opt),body=await response.json();assert.equal(response.status,200);assert.equal(body.summary.stale_head_sources,0);assert.equal(report.sourceFailures.some(x=>x.error==='source_head_stale'),false);assert.equal(body.sources[0].head_checked_at,upper);
  }
 });
-test('a throwing begin RPC records a collector incident and retains notification delivery',async()=>{
- const {createIncidentNotifier}=await import('../news-agent/notification-incidents.mjs');let observations,mail;
+test('a throwing begin RPC persists a collector incident and sends one fenced urgent notice',async()=>{
+ const {createIncidentNotifier,createIncidentStore}=await import('../news-agent/notification-incidents.mjs');
+ const calls=[],mails=[],claims=[{id:1,token:'fence',domain:'worker',entity:'collector',class:'source_or_persistence_failed',event:'opened',delivery:'urgent'},null];
+ const store=createIncidentStore({projectUrl:'https://fixture.supabase.co',serviceKey:'synthetic'},async (url,request)=>{
+  const name=url.pathname.split('/').at(-1),body=JSON.parse(request.body);
+  calls.push({name,body});
+  if(name==='warpcore_notification_claim')return Response.json(claims.shift());
+  return Response.json(true);
+ });
  const opt=options();opt.store.begin=async()=>{throw Error('private persistence detail');};
- const claims=[{id:1,token:'fence',domain:'worker',entity:'collector',class:'source_or_persistence_failed',event:'opened'},null];
- opt.notifyFailure=createIncidentNotifier({store:{observeBatch:async rows=>observations=rows,claim:async()=>claims.shift(),ack:async()=>{}},send:async input=>{mail=input;return {status:'sent'};}});
+ opt.notifyFailure=createIncidentNotifier({store,send:async input=>{mails.push(input);return {status:'sent'};}});
  const response=await h.handle(req(),{WARPCORE_CRON_TOKEN:token,NEWS_SOURCE_CONFIG:'[{"id":"source","adapter":"rss"}]'},{rss:{collectPage:async()=>assert.fail('cannot collect before lease')}},opt);
- assert.equal(response.status,502);assert.equal((await response.json()).notification.status,'sent');assert.ok(observations.some(o=>o.domain==='worker'&&o.entity==='collector'&&o.classes.includes('source_or_persistence_failed')));assert.equal(mail.incident.entity,'collector');assert.ok(!JSON.stringify(observations).includes('private persistence detail'));
+ assert.equal(response.status,502);assert.equal((await response.json()).notification.status,'sent');
+ const [observe,claim,ack,emptyClaim]=calls;
+ assert.equal(calls.length,4);assert.equal(observe.name,'warpcore_notification_observe_batch');
+ assert.ok(observe.body.p_observations.some(o=>o.domain==='worker'&&o.entity==='collector'&&o.classes.includes('source_or_persistence_failed')));
+ assert.ok(!JSON.stringify(observe.body).includes('private persistence detail'));
+ assert.deepEqual(claim,{name:'warpcore_notification_claim',body:{p_include_summary:true}});
+ assert.deepEqual(emptyClaim,claim);
+ assert.deepEqual(mails,[{incident:{id:1,token:'fence',domain:'worker',entity:'collector',class:'source_or_persistence_failed',event:'opened',delivery:'urgent'}}]);
+ assert.deepEqual(ack,{name:'warpcore_notification_ack',body:{p_id:1,p_token:'fence',p_status:'sent'}});
 });

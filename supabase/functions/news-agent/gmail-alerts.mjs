@@ -25,6 +25,21 @@ export const reasons=new Set(Object.keys(reasonLabels));
 const errors=new Set(['agent_run_failed','hosted_agent_unavailable']);
 const modes=new Set(['shadow','verification']);
 const statuses=new Set(['deferred','uncertain']);
+const incidentDomains=new Set(['source','verification','discovery','worker']);
+const sourceReasons=new Set(['source_timeout','source_network','source_content_type','source_body_limit','source_parse_failed','source_or_persistence_failed','malformed_source_dates','source_head_stale','source_http_error']);
+function groupedSummary(groups){
+ if(!Array.isArray(groups)||groups.length<1||groups.length>12)return null;
+ const keys=new Set();let total=0;
+ for(const group of groups){
+  if(!incidentDomains.has(group?.domain)||
+     !(reasons.has(group.class)||sourceReasons.has(group.class)||/^source_http_[1-5][0-9]{2}$/.test(group.class??''))||
+     !Number.isSafeInteger(group.count)||group.count<1)return null;
+  const key=group.domain+':'+group.class;
+  total+=group.count;if(keys.has(key)||total>12)return null;
+  keys.add(key);
+ }
+ return groups.map(({domain,class:code,count})=>domain+' / '+code+': '+count+' unresolved').join('\n');
+}
 function failureSummary(input){
  const status=Number.isInteger(input?.httpStatus)&&input.httpStatus>=500&&input.httpStatus<=599?input.httpStatus:null;
  const lines=[];
@@ -58,11 +73,11 @@ export function createGmailFailureNotifier({createTransport,password,account,tim
  const deadline=Number.isInteger(timeoutMs)&&timeoutMs>=1&&timeoutMs<=10000?timeoutMs:10000;
  return async (input,context={})=>{
   if(!configured)return {status:'unconfigured'};
-  const incident=input?.incident;
-  const summary=incident&&['opened','reminder','recovered'].includes(incident.event)&&/^[A-Za-z0-9_:-]{1,128}$/.test(incident.entity??'')&&/^[a-z][a-z0-9_]{0,63}$/.test(incident.class??'')?('Incident '+incident.event+': '+incident.domain+' '+incident.entity+' ('+incident.class+').'):failureSummary(input);if(summary===null)return {status:'suppressed'};
+  const incident=input?.incident,grouped=input?.incidentSummary!==undefined;
+  const summary=grouped?groupedSummary(input.incidentSummary):incident&&['opened','reminder','recovered'].includes(incident.event)&&incidentDomains.has(incident.domain)&&/^[A-Za-z0-9_:-]{1,128}$/.test(incident.entity??'')&&/^[a-z][a-z0-9_]{0,63}$/.test(incident.class??'')?('Incident '+incident.event+': '+incident.domain+' '+incident.entity+' ('+incident.class+').'):failureSummary(input);if(summary===null)return {status:'suppressed'};
   const event=['opened','reminder','recovered'].includes(incident?.event)?incident.event:'opened';
-  const subject=event==='recovered'?'Warp Core processing recovered':event==='reminder'?'Warp Core processing reminder':'Warp Core processing failure';
-  const introduction=event==='recovered'?'Warp Core processing has recovered.':event==='reminder'?'A Warp Core processing incident remains active.':'Warp Core encountered a processing failure.';
+  const subject=grouped?'Warp Core unresolved incident summary':event==='recovered'?'Warp Core processing recovered':event==='reminder'?'Warp Core processing reminder':'Warp Core processing failure';
+  const introduction=grouped?'Warp Core recorded unresolved processing conditions.':event==='recovered'?'Warp Core processing has recovered.':event==='reminder'?'A Warp Core processing incident remains active.':'Warp Core encountered a processing failure.';
   let transport,timer,closed=false;
   const controller=new AbortController();let resolveAbort;
   const aborted=new Promise(resolve=>{resolveAbort=resolve;});

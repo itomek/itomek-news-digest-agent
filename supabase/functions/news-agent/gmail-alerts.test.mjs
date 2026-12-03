@@ -70,3 +70,22 @@ test('incident event chooses fixed recovery or reminder copy and rejects injecte
   assert.equal(mail.subject,subject);assert.equal(mail.to,'fixture.owner@gmail.com');if(event==='recovered')assert.match(mail.text,/has recovered/);
  }
 });
+
+test('grouped mail reports bounded area and reason counts, not entity contents',async()=>{
+ const mails=[];const notify=createGmailFailureNotifier({account:'fixture.owner@gmail.com',password:secret,
+  createTransport:()=>({sendMail:async message=>{mails.push(message);return {accepted:['fixture.owner@gmail.com']};},close:()=>{}})});
+ await notify({incidentSummary:[
+  {domain:'verification',class:'paid_outcome_unknown',count:2,entity:secret},
+  {domain:'source',class:'source_network',count:3,raw:'private body'},
+ ]});
+ assert.equal(mails.length,1);assert.equal(mails[0].subject,'Warp Core unresolved incident summary');
+ assert.match(mails[0].text,/verification \/ paid_outcome_unknown: 2 unresolved/);
+ assert.match(mails[0].text,/source \/ source_network: 3 unresolved/);
+ assert.ok(!mails[0].text.includes(secret));assert.ok(!mails[0].text.includes('private body'));
+ for(const bad of [
+  [{domain:'source',class:'source_network',count:13}],
+  [{domain:'source',class:secret,count:1}],
+  [{domain:'source',class:'source_network',count:1},{domain:'source',class:'source_network',count:1}],
+ ])assert.deepEqual(await notify({incidentSummary:bad}),{status:'suppressed'});
+ assert.equal(mails.length,1);
+});

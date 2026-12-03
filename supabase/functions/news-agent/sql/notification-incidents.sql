@@ -1,5 +1,5 @@
 -- Optional reviewed install extension. No credentials or provider text is stored.
--- Defaults: reminder 24h, failed/uncertain retry 15m, claim lease 1m.
+-- Worker reminders 24h, failed/uncertain retry 15m, claim lease 1m.
 begin;
 create schema if not exists warpcore_private;
 revoke all on schema warpcore_private from public,anon,authenticated;
@@ -60,26 +60,52 @@ begin
 end $$;
 revoke all on function public.warpcore_notification_observe_batch(jsonb) from public,anon,authenticated;
 grant execute on function public.warpcore_notification_observe_batch(jsonb) to service_role;
-create or replace function public.warpcore_notification_claim() returns jsonb
+create or replace function public.warpcore_notification_claim(p_include_summary boolean) returns jsonb
 language plpgsql security definer set search_path=pg_catalog as $$
-declare r warpcore_private.notification_incidents; token uuid:=gen_random_uuid();
+declare r record; token uuid:=gen_random_uuid();
 begin
- select * into r from warpcore_private.notification_incidents where next_attempt_at<=now() and (claim_until is null or claim_until<=now()) order by next_attempt_at,id for update skip locked limit 1;
+ -- Mail selection is independent of the durable per-entity observation lifecycle.
+ -- A single source failure followed by silence never qualifies as persistence.
+ select i.*, policy.priority into r
+ from warpcore_private.notification_incidents i
+ cross join lateral (select case
+  when i.active and i.event='opened' and
+    (i.class in ('handoff_unconfirmed','invalid_handoff_claim','finish_unconfirmed') or
+     (i.domain='worker' and i.class in ('invalid_configuration','claim_unavailable','invalid_claim','source_or_persistence_failed','agent_run_failed','hosted_agent_unavailable'))) then 0
+  when i.active and i.event='opened' and i.class in
+    ('reservation_unconfirmed','dispatch_unconfirmed','settlement_unconfirmed','paid_outcome_unknown','receipt_unconfirmed') then 1
+  when i.domain='worker' and i.last_sent_at is not null
+    and i.class in ('invalid_configuration','claim_unavailable','invalid_claim','source_or_persistence_failed','agent_run_failed','hosted_agent_unavailable')
+    and i.event in ('reminder','recovered') then 2
+  when i.active and i.event='opened' and
+    ((i.domain='source' and i.last_observed_at-i.first_observed_at>=interval '1 hour') or
+     (i.class in ('handoff_deferred','history_lock_contention','evidence_or_history_unavailable','billed_invalid_completion')
+      and i.last_observed_at-i.first_observed_at>=interval '15 minutes')) then 3
+ end as priority) policy
+ where i.next_attempt_at<=now() and (i.claim_until is null or i.claim_until<=now())
+   and policy.priority is not null and (p_include_summary is true or policy.priority in (0,2))
+ order by policy.priority,i.next_attempt_at,i.id for update of i skip locked limit 1;
  if not found then return null;end if;
  update warpcore_private.notification_incidents set claim_token=token,claim_until=now()+interval '1 minute',next_attempt_at=now()+interval '15 minutes' where id=r.id;
- return jsonb_build_object('id',r.id,'token',token,'domain',r.domain,'entity',r.entity,'class',r.class,'event',r.event,'generation',r.generation);
+ return jsonb_build_object('id',r.id,'token',token,'domain',r.domain,'entity',r.entity,'class',r.class,'event',r.event,'generation',r.generation,'delivery',case when r.priority in (0,2) then 'urgent' else 'summary' end);
 end $$;
+-- Old Edge revisions call with no arguments. During a rolling upgrade they
+-- share the same locks/fences but cannot send routine rows separately.
+create or replace function public.warpcore_notification_claim() returns jsonb
+language sql security definer set search_path=pg_catalog as $$
+ select public.warpcore_notification_claim(false)
+$$;
 create or replace function public.warpcore_notification_ack(p_id bigint,p_token uuid,p_status text) returns boolean
 language plpgsql security definer set search_path=pg_catalog as $$
 begin
  if p_status not in ('sent','failed','timeout') then raise exception 'Invalid acknowledgment';end if;
  update warpcore_private.notification_incidents set claim_token=null,claim_until=null,
  last_sent_at=case when p_status='sent' then now() else last_sent_at end,
- next_attempt_at=case when p_status='sent' then case when active then now()+interval '24 hours' else 'infinity'::timestamptz end else now()+interval '15 minutes' end,
+ next_attempt_at=case when p_status='sent' then case when active and domain='worker' then now()+interval '24 hours' else 'infinity'::timestamptz end else now()+interval '15 minutes' end,
  event=case when p_status='sent' and active then 'reminder' else event end
  where id=p_id and claim_token=p_token and claim_until>now();
  return found;
 end $$;
-revoke all on function public.warpcore_notification_observe(text,text,text,jsonb,jsonb),public.warpcore_notification_claim(),public.warpcore_notification_ack(bigint,uuid,text) from public,anon,authenticated;
-grant execute on function public.warpcore_notification_observe(text,text,text,jsonb,jsonb),public.warpcore_notification_claim(),public.warpcore_notification_ack(bigint,uuid,text) to service_role;
+revoke all on function public.warpcore_notification_observe(text,text,text,jsonb,jsonb),public.warpcore_notification_claim(),public.warpcore_notification_claim(boolean),public.warpcore_notification_ack(bigint,uuid,text) from public,anon,authenticated;
+grant execute on function public.warpcore_notification_observe(text,text,text,jsonb,jsonb),public.warpcore_notification_claim(),public.warpcore_notification_claim(boolean),public.warpcore_notification_ack(bigint,uuid,text) to service_role;
 commit;

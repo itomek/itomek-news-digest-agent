@@ -32,7 +32,7 @@ function fixture(){
  state.evidenceFetcher=async(request,options)=>{events.push({name:'source_get'});assert.equal(request,url);assert.equal(options.method,'GET');assert.equal(options.headers.Authorization,undefined);return new Response(body,{headers:{'content-type':'text/plain'}});};
  state.modelFetcher=async(request,options)=>{
   events.push({name:'model_post'});assert.equal(request,'https://openrouter.ai/api/v1/chat/completions');assert.equal(options.method,'POST');assert.equal(options.headers.Authorization,'Bearer '+cfg.apiKey);
-  assert.equal(hash(options.body),reservedHash);const parsed=JSON.parse(options.body),input=JSON.parse(parsed.messages[1].content);state.projectedInput=input;assert.equal(input.evidence[0].privateIgnored,undefined);assert.equal(JSON.stringify(input.history).includes('never-in-prompt'),false);assert.equal(parsed.stream,false);
+  assert.equal(hash(options.body),reservedHash);const parsed=JSON.parse(options.body),input=JSON.parse(parsed.messages[1].content);state.projectedInput=input;assert.equal(input.evidence[0].privateIgnored,undefined);assert.equal(JSON.stringify(input.currentBatch??input.history).includes('never-in-prompt'),false);assert.equal(parsed.stream,false);
   return Response.json({id:'fixture-generation',model:state.config.model,provider:state.config.expectedProvider,usage:{prompt_tokens:100,completion_tokens:200,total_tokens:300,cost:.01},choices:[{finish_reason:'stop',message:{content:JSON.stringify({result:wireResult(state.result,input)})}}]});
  };
  return state;
@@ -320,4 +320,40 @@ test('current batch overflow and exact repeats stop before source or paid work',
   assert.equal(f.events.at(-1).args.p_reason,batch.exactRepeat?'exact_repeat':'current_batch_capacity');
   assert.equal(f.events.some(e=>['source_get','warpcore_verification_reserve','model_post'].includes(e.name)),false);
  }
+});
+
+test('current-batch Gemma pins the accepted rate and reserves the exact sent HTTP bytes',async()=>{
+ const f=fixture(),base=f.rpc,fetchModel=f.modelFetcher,model='google/gemma-4-26b-a4b-it';
+ const approved=approvedRuntimeModel(model);
+ f.currentBatchOnly=true;
+ Object.assign(f.config,{model,allowedModels:[model],expectedProvider:approved.provider,maxCostCredits:approved.maxCostCredits});
+ f.rpc=(name,args)=>{
+  assert.notEqual(name,'warpcore_agent_history');
+  return name==='warpcore_verification_batch'?{snapshotHash:historyHash,complete:true,entries:[]}:base(name,args);
+ };
+ let sentHash,wire;
+ f.modelFetcher=(url,options)=>{
+  wire=JSON.parse(options.body);
+  sentHash=hash(options.body);
+  return fetchModel(url,options);
+ };
+ const result=await run(f);
+ assert.deepEqual(wire?.provider,{only:['primeintellect/bf16'],order:['primeintellect/bf16'],allow_fallbacks:false,
+  require_parameters:true,max_price:{prompt:.10,completion:.36,request:0},zdr:true},JSON.stringify(result));
+ assert.equal(wire.max_tokens,4096);
+ assert.equal(result.status,'submitted',JSON.stringify(result));
+ const reserved=f.events.find(event=>event.name==='warpcore_verification_reserve').args;
+ assert.equal(reserved.p_max,.036045);
+ assert.equal(reserved.p_hash,sentHash);
+ assert.equal(f.material.requestSha256,sentHash);
+});
+
+test('legacy Gemma verification retains the archived reference price',async()=>{
+ const f=fixture(),fetchModel=f.modelFetcher,model='google/gemma-4-26b-a4b-it',approved=approvedRuntimeModel(model);
+ Object.assign(f.config,{model,allowedModels:[model],expectedProvider:approved.provider,maxCostCredits:approved.maxCostCredits});
+ f.modelFetcher=(url,options)=>{
+  assert.equal(JSON.parse(options.body).provider.max_price.completion,.30);
+  return fetchModel(url,options);
+ };
+ assert.equal((await run(f)).status,'submitted');
 });

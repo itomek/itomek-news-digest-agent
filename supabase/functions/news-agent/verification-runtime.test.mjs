@@ -306,3 +306,18 @@ test('real wire acquisition failures persist bounded reasons before any paid res
   assert.equal((await run(f)).status,'deferred');assert.equal(f.events.find(e=>e.name==='warpcore_verification_finish').args.p_reason,reason);assert.equal(f.events.some(e=>['warpcore_verification_reserve','model_post'].includes(e.name)),false);
  }
 });
+
+test('current batch overflow and exact repeats stop before source or paid work',async()=>{
+ for(const batch of [{complete:false},{exactRepeat:true}]){
+  const f=fixture(),base=f.rpc;
+  f.currentBatchOnly=true;
+  f.rpc=async(name,args)=>{
+   assert.notEqual(name,'warpcore_agent_history');
+   return name==='warpcore_verification_batch'?batch:base(name,args);
+  };
+  const result=await run(f);
+  assert.equal(result.status,'deferred');
+  assert.equal(f.events.at(-1).args.p_reason,batch.exactRepeat?'exact_repeat':'current_batch_capacity');
+  assert.equal(f.events.some(e=>['source_get','warpcore_verification_reserve','model_post'].includes(e.name)),false);
+ }
+});

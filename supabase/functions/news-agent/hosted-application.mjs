@@ -54,7 +54,7 @@ export function createHostedApplication(config,dependencies={}){
     if(!approved||Object.keys(value).length!==5||typeof value.apiKey!=='string'||!value.apiKey||value.maxOutputTokens!==approved.maxOutputTokens||value.maxCostCredits!==approved.maxCostCredits||!Array.isArray(value.allowedSourceHosts)||!value.allowedSourceHosts.length)throw Error();
     return {...value,enabled:true,requireModelProfile:true,allowedModels:[approved.model],expectedProvider:approved.provider,reviewBatchSize:approved.reviewBatchSize,timeoutMs:60000,leaseSeconds:180};
    })();
-   const getDiscovery=async()=>{const settings=await getSettings();return discovery??=discoveryFactory({...config,invocationOptions:{pageSteps:10,reviewBatchSize:settings.reviewBatchSize,releaseLeaseOnSuccess:true,sourceLinkSelection:config.sourceLinkSelection===true},runtimeConfig:settings});};
+   const getDiscovery=async()=>{const settings=await getSettings();return discovery??=discoveryFactory({...config,invocationOptions:{pageSteps:10,reviewBatchSize:settings.reviewBatchSize,releaseLeaseOnSuccess:true,sourceLinkSelection:config.sourceLinkSelection===true,currentBatchOnly:config.currentBatchOnly===true},runtimeConfig:settings});};
    const getVerifier=async()=>{
     if(typeof verifierFactory!=='function')throw Error('Verification service not installed');
     return verifier??=verifierFactory({...config,runtimeConfig:await getSettings()});
@@ -87,7 +87,7 @@ export function createHostedApplication(config,dependencies={}){
    const finish=async response=>{
     if(typeof dependencies.notifyFailure!=='function'||response.status===400||response.status===401)return response;
     let status='failed';
-    try{const body=await response.clone().json();const report=await dependencies.notifyFailure({steps:notificationSteps.length?notificationSteps:steps,error:body.error,httpStatus:response.status,workerObservations:notificationSteps.some(step=>['advanced','submitted','verified'].includes(step.status))?[{entity:'hosted-agent',resolved:['hosted_agent_unavailable','agent_run_failed']}]:[]});if(['sent','failed','timeout','unconfigured','suppressed'].includes(report?.status))status=report.status;}catch{}
+    try{const body=await response.clone().json();const report=await dependencies.notifyFailure({steps:notificationSteps.length?notificationSteps:steps,error:body.error??(body.reason==='current_batch_capacity'?'agent_run_failed':undefined),httpStatus:response.status,workerObservations:notificationSteps.some(step=>['advanced','submitted','verified'].includes(step.status))?[{entity:'hosted-agent',resolved:['hosted_agent_unavailable','agent_run_failed']}]:[]});if(['sent','failed','timeout','unconfigured','suppressed'].includes(report?.status))status=report.status;}catch{}
     if(status==='suppressed')return response;
     return Response.json({...await response.json(),notification:{status}},{status:response.status});
    };

@@ -1,3 +1,4 @@
+import {CURRENT_BATCH_POLICY_VERSION,projectCurrentBatch} from './current-batch.mjs';
 import {fetchGithubReleaseEvidence} from './github-release-verification.mjs';
 import {createReviewPacket,approveReview} from '../_shared/curation.mjs';
 import {previewRecord} from '../_shared/publishing.mjs';
@@ -84,7 +85,7 @@ function attemptDiagnostic(error,secret){
  if(Number.isInteger(error.decisionIndex)&&error.decisionIndex>=0&&error.decisionIndex<=99)out.decisionIndex=error.decisionIndex;
  return Object.keys(out).length?out:undefined;
 }
-export async function runVerificationInvocation({config={},rpc,modelFetcher,evidenceFetcher,now=()=>new Date().toISOString()}={}){
+export async function runVerificationInvocation({config={},rpc,modelFetcher,evidenceFetcher,currentBatchOnly=false,now=()=>new Date().toISOString()}={}){
  if(config.enabled!==true)return {status:'disabled',publishingEnabled:false};
  if(!configured(config)||typeof rpc!=='function'||typeof modelFetcher!=='function'||typeof evidenceFetcher!=='function')return {status:'deferred',reason:'invalid_configuration',publishingEnabled:false};
  const approved=approvedRuntimeModel(config.model);
@@ -109,7 +110,14 @@ export async function runVerificationInvocation({config={},rpc,modelFetcher,evid
   if(!plain(snapshot)||snapshot.story_key!==job.storyKey||!sha(snapshot.evidence_hash)||!Array.isArray(snapshot.evidence)||snapshot.evidence.length<1||snapshot.evidence.length>20)throw Error();
   const evidence=snapshot.evidence.map(e=>{if(!plain(e))throw Error();return project(e,['id','url','text','sourceType','visibility','sourceLinks','nativeUri','nativeUrl','nativeCid','nativeAuthorDid']);});
   sourceStage='history_unavailable';
-  const history=await readHistory(rpc,started),sources=[];let remainingBytes=approved.provider==='Cerebras'?120000:200000; // Full captures or deferral, never truncation; Cerebras retains a bounded capacity mitigation, not a token-context guarantee.
+  let comparison;
+  if(currentBatchOnly){
+   const batch=await rpc('warpcore_verification_batch',{...ids,p_evidence_hash:snapshot.evidence_hash});
+   if(batch?.exactRepeat===true)return finishDeferred('model_deferred','exact_repeat');
+   if(batch?.complete===false)return finishDeferred('evidence_or_history_unavailable','current_batch_capacity');
+   comparison={currentBatch:projectCurrentBatch(batch)};
+  }else comparison={history:await readHistory(rpc,started)};
+  const sources=[];let remainingBytes=approved.provider==='Cerebras'?120000:200000; // Full captures or deferral, never truncation; Cerebras retains a bounded capacity mitigation, not a token-context guarantee.
   sourceStage='source_unavailable';
   for(const item of evidence){
    if(Date.now()-started>30000||remainingBytes<1)throw Error();
@@ -126,7 +134,7 @@ export async function runVerificationInvocation({config={},rpc,modelFetcher,evid
   }
   if(Date.now()-started>40000)throw Error();
   sourceStage='verification_input_invalid';
-  input={storyKey:job.storyKey,evidenceHash:snapshot.evidence_hash,evidence,sources,history,now:now()};
+  input={storyKey:job.storyKey,evidenceHash:snapshot.evidence_hash,evidence,sources,...comparison,now:now()};
   request=buildVerificationRequest(input,{model:config.model,maxOutputTokens:config.maxOutputTokens});
   requestSha256=await hash(JSON.stringify({...request,stream:false}));
  }catch(error){
@@ -143,7 +151,7 @@ export async function runVerificationInvocation({config={},rpc,modelFetcher,evid
  try{if(await rpc('warpcore_verification_dispatch',ids)!==true)throw Error();}
  catch{return {status:'uncertain',reason:'dispatch_unconfirmed',...flags};}
  let result;
- try{result=await verifyWithOpenRouter(request,{...config,reservation:{id:reservation,maxCostCredits:approved.maxCostCredits}},modelFetcher);}
+ try{result=await verifyWithOpenRouter(request,{...config,currentBatchOnly,reservation:{id:reservation,maxCostCredits:approved.maxCostCredits}},modelFetcher);}
  catch(error){
   const billed=error instanceof OpenRouterAttemptError&&validUsage(error?.usage)&&billedCodes.has(error.code);
   const diagnostic=attemptDiagnostic(error,config.apiKey),usage=billed?project(error.usage,['promptTokens','completionTokens','totalTokens','costCredits']):undefined;
@@ -164,7 +172,7 @@ export async function runVerificationInvocation({config={},rpc,modelFetcher,evid
  try{const packet=await createReviewPacket({storyKey:input.storyKey,evidence:input.evidence,editorial:validated.editorial});const draft=await approveReview(packet,{factsVerified:true,meaningfulChange:true,scopeApproved:true,contentHash:packet.contentHash});if(draft.mode!=='repost')await previewRecord(draft,input.now);}catch{return finishDeferred('verification_post_unpublishable');}
  const material={version:'agent-verification-v1',agentId:AGENT,runId:job.rankingRunId,storyKey:job.storyKey,evidenceHash:input.evidenceHash,
  editorial:{...validated.editorial,verification:{checkedAt:input.now,sourceUrls:input.sources.filter(s=>validated.editorial.evidenceIds.includes(s.evidenceId)).map(s=>s.url),reason:'Model-supported primary-evidence judgment with validated exact quote bindings.'}},
- model:approved.model,policyVersion:POLICY_VERSION,requestProfileVersion:VERIFICATION_REQUEST_PROFILE_VERSION,requestSha256,judgment:validated.judgment,sources:input.sources};
+ model:approved.model,policyVersion:currentBatchOnly?CURRENT_BATCH_POLICY_VERSION:POLICY_VERSION,requestProfileVersion:VERIFICATION_REQUEST_PROFILE_VERSION,requestSha256,judgment:validated.judgment,sources:input.sources};
  let receipt;
  try{receipt=await rpc('warpcore_agent_issue_receipt',{p_material:material});if(!uuid(receipt))throw Error();}
  catch{return {status:'uncertain',reason:'receipt_unconfirmed',...flags};}

@@ -1,3 +1,4 @@
+import {CURRENT_BATCH_POLICY_VERSION,projectCurrentBatch} from './current-batch.mjs';
 import {tryArticleExcerpt} from './article-excerpt.mjs';
 import {requestProfileForModel,expectedProviderForModel} from './model-profiles.mjs';
 import {approvedRuntimeModel} from './approved-runtime-models.mjs';
@@ -26,8 +27,8 @@ export function newPagedShadowRun({runId,scanStartedAt}={}){
  if(!uuid.test(runId??'')||!Number.isFinite(Date.parse(scanStartedAt)))throw Error('Run identity and fixed scan timestamp required');
  return {storageKind:'paged-v1',runId,scanStartedAt,policyVersion:POLICY_VERSION,revision:0,phase:'scan',cursor:null,candidateCount:0,reviewedCount:0,activeBatch:null,publishingEnabled:false};
 }
-function validateState(state,runId){
- if(!state||Object.keys(state).length!==fields.length||fields.some(k=>!Object.hasOwn(state,k))||state.storageKind!=='paged-v1'||state.runId!==runId||state.policyVersion!==POLICY_VERSION||state.publishingEnabled!==false||!Number.isFinite(Date.parse(state.scanStartedAt))||!integer(state.revision,0)||!integer(state.candidateCount,0)||!integer(state.reviewedCount,0,state.candidateCount)||!['scan','review','reviewing','uncertain','complete'].includes(state.phase))throw Error('Invalid compact checkpoint');
+function validateState(state,runId,policyVersion){
+ if(!state||Object.keys(state).length!==fields.length||fields.some(k=>!Object.hasOwn(state,k))||state.storageKind!=='paged-v1'||state.runId!==runId||state.policyVersion!==policyVersion||state.publishingEnabled!==false||!Number.isFinite(Date.parse(state.scanStartedAt))||!integer(state.revision,0)||!integer(state.candidateCount,0)||!integer(state.reviewedCount,0,state.candidateCount)||!['scan','review','reviewing','uncertain','complete'].includes(state.phase))throw Error('Invalid compact checkpoint');
  if(state.candidateCount===0?state.cursor!==null:!key.test(state.cursor??''))throw Error('Invalid cursor');
  if(state.phase==='scan'&&state.reviewedCount!==0||state.phase==='complete'&&state.reviewedCount!==state.candidateCount)throw Error('Invalid coverage');
  if(['reviewing','uncertain'].includes(state.phase)){
@@ -48,7 +49,8 @@ function projectCandidates(page,cursor){
 // SQL owns normalized candidate/decision rows and atomic lease/CAS transitions.
 export async function runPagedShadowInvocation({runId,config={},query,fetcher,fetchPage,articleFetcher,now=()=>performance.now()}={},options={}){
  if(config.enabled!==true)return {status:'disabled',...flags};
- const cfg=structuredClone(config),{pageSteps=1,reviewBatchSize=25,releaseLeaseOnSuccess=false,sourceLinkSelection=false}=options;
+ const cfg=structuredClone(config),{pageSteps=1,reviewBatchSize=25,releaseLeaseOnSuccess=false,sourceLinkSelection=false,currentBatchOnly=false}=options;
+ const policyVersion=currentBatchOnly?CURRENT_BATCH_POLICY_VERSION:POLICY_VERSION;
  // Profiles are code-owned; source/caller metadata cannot replace routing or prices.
  delete cfg.requestProfile;
  delete cfg.expectedProvider;
@@ -71,11 +73,11 @@ export async function runPagedShadowInvocation({runId,config={},query,fetcher,fe
  try{
   const lease=await call('claim',[runId,leaseSeconds]);if(lease===null)return {status:'busy',...flags};
   if(typeof lease!=='string'||!lease)throw Error('Invalid lease');
-  let state=validateState(await call('load',[runId]),runId);
-  const binding={model:cfg.model,maxOutputTokens:cfg.maxOutputTokens,maxCostCredits:cfg.maxCostCredits,timeoutMs,maxResponseBytes,reviewBatchSize,...(expectedProvider===undefined?{}:{expectedProvider}),policyVersion:POLICY_VERSION,routing:'openrouter-no-fallback',...(requestProfile?{requestProfile}: {})};
+  let state=validateState(await call('load',[runId]),runId,policyVersion);
+  const binding={model:cfg.model,maxOutputTokens:cfg.maxOutputTokens,maxCostCredits:cfg.maxCostCredits,timeoutMs,maxResponseBytes,reviewBatchSize,...(expectedProvider===undefined?{}:{expectedProvider}),policyVersion,routing:'openrouter-no-fallback',...(requestProfile?{requestProfile}: {})};
   if(await call('paged_bind_config',[runId,lease,binding])!==true)throw Error('Configuration binding unconfirmed');
   const adopt=(value,patch)=>{
-   const next=validateState(value,runId),expected={...state,...patch,revision:state.revision+1};
+   const next=validateState(value,runId,policyVersion),expected={...state,...patch,revision:state.revision+1};
    if(fields.some(k=>JSON.stringify(next[k])!==JSON.stringify(expected[k])))throw Error('Unexpected checkpoint transition');
    state=next;return state;
   };
@@ -100,14 +102,20 @@ export async function runPagedShadowInvocation({runId,config={},query,fetcher,fe
    const remaining=state.candidateCount-state.reviewedCount;
    const preview=projectCandidates(await call('paged_preview',[runId,lease,state.revision,reviewBatchSize]),null);
    if(preview.length>Math.min(reviewBatchSize,remaining)||(remaining===0?preview.length!==0:preview.length===0))throw Error('Incomplete review preview');
-   const history=sourceLinkSelection&&preview.length?await call('paged_link_history',[runId,lease,state.revision]):undefined;
-   if(sourceLinkSelection&&preview.length&&(!history||history.snapshotComplete!==true||!key.test(history.snapshotHash??'')||!integer(history.slots,0,5)||typeof history.preparedAt!=='string'||!Number.isFinite(Date.parse(history.preparedAt))))throw Error('Bound source-link history unavailable');
-   const buildRequest=batch=>buildReviewRequest(batch,cfg,{sourceLinkHistory:history});
-   const wireOptions={onePassHeadlines:history!==undefined&&approvedRuntimeModel(cfg.model)!==undefined};
+   const needsContext=sourceLinkSelection||currentBatchOnly;
+   const history=needsContext&&preview.length?await call('paged_link_history',[runId,lease,state.revision]):undefined;
+   if(currentBatchOnly&&history?.complete===false&&history.coverageMode==='current-batch-v1'){
+    return finish({status:'deferred',reason:'current_batch_capacity',state,...flags});
+   }
+   if(needsContext&&preview.length&&(!history||history.snapshotComplete!==true||!key.test(history.snapshotHash??'')||!integer(history.slots,0,5)||typeof history.preparedAt!=='string'||!Number.isFinite(Date.parse(history.preparedAt))))throw Error('Bound source-link history unavailable');
+   if(currentBatchOnly&&history?.coverageMode!=='current-batch-v1'&&preview.length)throw Error('Current batch policy is unavailable');
+   const batchContext=currentBatchOnly&&history?projectCurrentBatch(history):undefined;
+   const buildRequest=batch=>buildReviewRequest(batch,cfg,batchContext?{currentBatch:batchContext,relayHeadlines:sourceLinkSelection}:{sourceLinkHistory:history});
+   const wireOptions={currentBatchOnly,onePassHeadlines:sourceLinkSelection&&history!==undefined&&approvedRuntimeModel(cfg.model)!==undefined};
    // Fit exact serialized HTTP bytes before freezing any batch or reserving credit.
    // Shrinking invocation work never skips a candidate or limits total review.
-   if(history?.slots===0)return finish({status:'deferred',reason:'source_link_backpressure',state,...flags});
-   let size=Math.min(preview.length,history?.slots??preview.length);
+   if(sourceLinkSelection&&history?.slots===0)return finish({status:'deferred',reason:'source_link_backpressure',state,...flags});
+   let size=Math.min(preview.length,sourceLinkSelection?(history?.slots??preview.length):preview.length);
    while(size>0){
     try{serializeReviewBody(buildRequest(preview.slice(0,size)),wireOptions);break;}
     catch(error){if(!(error instanceof OpenRouterAttemptError)||error.code!=='request_too_large')throw error;size--;}
@@ -146,7 +154,7 @@ export async function runPagedShadowInvocation({runId,config={},query,fetcher,fe
      // Store in frozen candidate order even if the provider reorders decisions.
      const decisions=batch.map(c=>result.decisions.find(d=>d.id===c.id));
      const relays=[];
-     const selected=history?batch.filter(c=>decisions.find(d=>d.id===c.id)?.action==='verify'&&['rss','official_html'].includes(c.sourceType)):[];
+     const selected=sourceLinkSelection&&history?batch.filter(c=>decisions.find(d=>d.id===c.id)?.action==='verify'&&['rss','official_html'].includes(c.sourceType)):[];
      // Fetches are parallel, bounded, and never run on a tight lease. The
      // already-settled review and the title/link fallback need no new model.
      const articles=deadline-now()>=15000?await Promise.all(selected.map(c=>tryArticleExcerpt(c,{allowedHosts:cfg.allowedSourceHosts,fetcher:articleFetcher}))):[];

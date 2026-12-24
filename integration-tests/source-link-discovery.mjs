@@ -5,6 +5,9 @@ import {randomUUID,createHash} from 'node:crypto';
 import {PGlite} from '@electric-sql/pglite';
 import {deterministicTid} from '../supabase/functions/_shared/publishing.mjs';
 import {sendPrepared,reconcile} from '../supabase/functions/_shared/sender.mjs';
+import {candidateRow} from '../supabase/functions/bluesky-collect/store.mjs';
+import {runVerificationInvocation} from '../supabase/functions/news-agent/verification-runtime.mjs';
+import {CURRENT_BATCH_POLICY_VERSION} from '../supabase/functions/news-agent/current-batch.mjs';
 import {newPagedShadowRun,runPagedShadowInvocation} from '../supabase/functions/news-agent/paged-runtime.mjs';
 const db=new PGlite(),model='openai/gpt-oss-120b',account='did:plc:pfq2p7n2oiiy2k4pv6xnsgdk';
 const cfg={enabled:true,model,allowedModels:[model],maxOutputTokens:8192,maxCostCredits:.076596,apiKey:'fixture',timeoutMs:1000};
@@ -172,6 +175,144 @@ try{
   }
  }
  assert.ok(!(await read()).some(row=>releases.some(entry=>entry.id===row.story_key)),'the release fixture produces no public record');
+ // Migrate the real disposable schema after the legacy-mode tests.
+ await load('../supabase/functions/news-agent/sql/shadow-producer.sql');
+ await load('../supabase/functions/news-agent/sql/verification-jobs.sql');
+ const finishWithReason=await fs.readFile(new URL('../supabase/migrations/20261118175407_warpcore_interest_policy_and_reasons.sql',import.meta.url),'utf8');
+ await db.exec(finishWithReason.split('do $$')[0]+'commit;');
+ await db.exec("create table shadow_agent.health_progress(entity text,entity_id text,created_at timestamptz,progressed_at timestamptz,primary key(entity,entity_id));");
+ await load('../supabase/migrations/20261123051515_unpaid_verification_source_recovery.sql');
+ await db.exec(`update shadow_agent.producer_settings set policy_version='2026-11-21.1',enabled=false;
+ update shadow_agent.runs set lease_until=null,state=state||jsonb_build_object('phase','complete')
+ where state->>'storageKind'='paged-v1';`);
+ await load('../supabase/migrations/20261224193000_warpcore_current_batch.sql');
+ await q("update public.warpcore_publications set state='published' where state='prepared'");
+ const enlarge=Array.from({length:800},(_,i)=>make(2000+i,'Pre-cutover historical evidence marker '+i));
+ await seed(...enlarge);
+ await q(`insert into public.warpcore_publications(account_did,story_key,state,record_payload,record_key,content_hash,prepared_at)
+ select $1,s,'published','{}'::jsonb,right(s,13),s,'2024-01-01'::timestamptz
+ from unnest($2::text[]) s`,[account,enlarge.map(c=>c.id)]);
+ const releasesNow=[
+  make(30,'Project enables offline inference on the Example X2','https://github.com/lemonade-sdk/lemonade/releases/tag/v100.1.0'),
+  make(31,'Project makes memory tuning available directly through its remote console','https://github.com/lemonade-sdk/lemonade/releases/tag/v100.1.1'),
+  make(32,'Project introduces an accessibility tool','https://github.com/lemonade-sdk/lemonade/releases/tag/v100.1.2'),
+  make(33,'Project enables offline inference on previously unsupported Y3','https://github.com/lemonade-sdk/lemonade/releases/tag/v100.1.3'),
+  make(34,'Project releases a separate deployment integration','https://github.com/lemonade-sdk/lemonade/releases/tag/v100.1.4'),
+  make(35,'Offline inference arrives on the X2, same announcement from a second source','https://github.com/lemonade-sdk/lemonade/releases/tag/v100.1.5')
+ ];
+ const batchRun=await seed(...releasesNow),batchBodies=[];
+ await q("update shadow_agent.runs set state=jsonb_set(state,'{policyVersion}',to_jsonb($2::text)) where id=$1",[batchRun,CURRENT_BATCH_POLICY_VERSION]);
+ const current=()=>runPagedShadowInvocation({runId:batchRun,config:cfg,fetchPage:async({cursor})=>cursor?[]:releasesNow,
+  query:(sql,args)=>db.query(sql.replace(/shadow_agent\.(paged_link_[a-z]+)/,'public.warpcore_shadow_$1'),args),
+  fetcher:async(_url,{body})=>{
+   const req=JSON.parse(body),modelData=JSON.parse(req.messages[1].content);
+   batchBodies.push(modelData);
+   assert.equal(modelData.policyVersion,CURRENT_BATCH_POLICY_VERSION);
+   assert.equal('priorCoverage' in modelData,false);
+   assert.doesNotMatch(body,/Pre-cutover historical evidence marker|Historic evidence/);
+   assert.doesNotMatch(req.messages[0].content,/Read all published|Compare against priorCoverage/);
+   assert.equal('max_price' in req.provider,false);
+   if(batchBodies.length===2){
+    assert.equal(modelData.currentBatch.entries[0].storyKey,releasesNow[0].id);
+    await q("update public.warpcore_candidates set text='Changed prior sync, unrelated to current comparison' where story_key=$1",[enlarge[0].id]);
+   }
+   return Response.json({id:'scope-fixture-'+batchBodies.length,model,provider:'Cerebras',
+    usage:{prompt_tokens:2,completion_tokens:2,total_tokens:4,cost:.01},choices:[{finish_reason:'stop',message:{content:JSON.stringify({decisions:Object.fromEntries(
+     modelData.candidates.map(c=>[c.id,{rating:c.id===releasesNow[5].id&&modelData.currentBatch.entries.length?'skip':'verify_i2_r2',reason:'Synthetic current run comparison'}])
+    )})}}]});
+  }
+ },{pageSteps:2,reviewBatchSize:16,releaseLeaseOnSuccess:true,sourceLinkSelection:true,currentBatchOnly:true});
+ await current();await current();await current();await current();
+ assert.equal(batchBodies.length,2);
+ assert.equal(batchBodies[0].currentBatch.entries.length,0);
+ assert.deepEqual(batchBodies[1].currentBatch.entries.map(e=>e.storyKey),releasesNow.slice(0,5).map(e=>e.id));
+ assert.deepEqual((await q("select decision->>'action' action from shadow_agent.decisions where run_id=$1 order by ordinal",[batchRun])).map(d=>d.action),['verify','verify','verify','verify','verify','skip']);
+ assert.equal((await q("select count(*)::int n from shadow_agent.source_link_reviews where run_id=$1 and current_at_commit",[batchRun]))[0].n,2);
+ assert.ok(!(await read()).some(row=>releasesNow.some(c=>c.id===row.story_key)));
+
+ // The selected predecessor was saved already. The next full verification
+ // receives its same-run selection without sending any old ledger entries.
+ await q(`insert into public.warpcore_publications(account_did,story_key,state,record_payload,record_key,content_hash,prepared_at)
+ values($1,$2,'published','{}',right($2,13),$2,'2024-01-01')`,[account,releasesNow[0].id]);
+ await q("update shadow_agent.verification_settings set enabled=true,submit_enabled=true,job_limit_credits=.3");
+ const rpcNames={
+  warpcore_verification_claim:[],warpcore_curator_snapshot:['p_story'],warpcore_verification_batch:['p_job','p_lease','p_evidence_hash'],
+  warpcore_verification_reserve:['p_job','p_lease','p_hash','p_max','p_metadata'],warpcore_verification_dispatch:['p_job','p_lease'],
+  warpcore_verification_settle:['p_job','p_lease','p_status','p_cost','p_audit'],warpcore_agent_issue_receipt:['p_material'],
+  warpcore_verification_finish:['p_job','p_lease','p_status','p_receipt','p_reason'],warpcore_verification_handoff:['p_job','p_lease']
+ };
+ let verifiedCalls=0;
+ const verified=await runVerificationInvocation({config:{...cfg,expectedProvider:'Cerebras',allowedSourceHosts:['github.com']},currentBatchOnly:true,
+  rpc:async(name,args)=>{
+   const fields=rpcNames[name];assert.ok(fields,name);
+   return (await q('select public.'+name+'('+fields.map((_,i)=>'$'+(i+1)).join(',')+') as value',fields.map(key=>args[key])))[0].value;
+  },
+  evidenceFetcher:async url=>{
+   assert.equal(url,'https://api.github.com/repos/lemonade-sdk/lemonade/releases/tags/v100.1.1');
+   return Response.json({html_url:releasesNow[1].sourceUrl,tag_name:'v100.1.1',draft:false,prerelease:false,
+    published_at:new Date(Date.now()-1000).toISOString(),body:'This release adds remote console memory tuning. Users can adjust memory settings without restarting the service.'});
+  },
+  modelFetcher:async(_url,{body})=>{
+   verifiedCalls++;
+   const req=JSON.parse(body),input=JSON.parse(req.messages[1].content),roles=input.sources[0].quoteRoles;
+   assert.equal('history' in input,false);
+   assert.deepEqual(input.currentBatch.entries.map(row=>row.storyKey),[releasesNow[0].id]);
+   assert.doesNotMatch(body,/PriorCoverage|Pre-cutover historical evidence marker|Changed prior sync/);
+   await q("update public.warpcore_candidates set text='Another unrelated ledger revision' where story_key=$1",[enlarge[1].id]);
+   const result={action:'approve',editorial:{political:false,summary:'The remote console adds memory tuning.',
+    whyItMatters:'Changes no longer require a service restart.',change:'Memory tuning from the remote console.',evidenceIds:[input.evidence[0].id]},
+    publicationDate:new Date().toISOString().slice(0,10),scopeReason:'Tools for remote inference tuning.',changeReason:'A distinct tuning feature.',
+    dedupReason:'Different from hardware support.',supports:{summary:roles.content[0],whyItMatters:roles.content[0],change:roles.content[0],publicationDate:roles.publicationDate[0]}};
+   return Response.json({id:'verified-current-batch',model,provider:'Cerebras',usage:{prompt_tokens:2,completion_tokens:3,total_tokens:5,cost:.01},
+    choices:[{finish_reason:'stop',message:{content:JSON.stringify({result})}}]});
+  }
+ });
+ assert.equal(verifiedCalls,1,JSON.stringify(verified));
+ assert.equal(verified.status,'submitted',JSON.stringify(verified));
+ const [{material}]=await q('select material from agent_verification.receipts where id=$1',[verified.receiptId]);
+ assert.equal(material.policyVersion,CURRENT_BATCH_POLICY_VERSION);
+ assert.equal((await q('select agent_verification.receipt_current($1) as current',[verified.receiptId]))[0].current,true);
+
+ await assert.rejects(q('select public.warpcore_agent_history()'),/Legacy history is unavailable/);
+ await assert.rejects(q('select public.warpcore_agent_issue_receipt($1)',[{...material,policyVersion:'2026-11-21.1'}]),/Invalid current batch receipt policy/);
+ const unrelatedLegacy={...material,runId,policyVersion:'2026-11-21.1',requestSha256:createHash('sha256').update('legacy immutable fixture').digest('hex')};
+ const [{digest:legacyHash}]=await q('select agent_verification.history_hash($1) as digest',[material.storyKey]);
+ unrelatedLegacy.judgment={...material.judgment,historyHash:legacyHash};
+ const [{legacyReceipt}]=await q('select public.warpcore_agent_issue_receipt($1) as "legacyReceipt"',[unrelatedLegacy]);
+ await q("update public.warpcore_candidates set text='Unrelated ledger revision after both receipts' where story_key=$1",[enlarge[2].id]);
+ assert.equal((await q('select agent_verification.receipt_current($1) as current',[legacyReceipt]))[0].current,false);
+ assert.equal((await q('select agent_verification.receipt_current($1) as current',[verified.receiptId]))[0].current,true);
+ await q("update shadow_agent.decisions set decision=jsonb_set(decision,'{action}','\"skip\"') where run_id=$1 and ordinal=1",[batchRun]);
+ assert.equal((await q('select agent_verification.receipt_current($1) as current',[verified.receiptId]))[0].current,false);
+ const [{retryAllowed}]=await q('select shadow_agent.in_verification_cohort($1) as "retryAllowed"',[runId]);
+ assert.equal(retryAllowed,false,'prior discovery version cannot reenter the outstanding verification cohort');
+
+ const rollingUrl='https://api-docs.deepseek.com/updates/';
+ const dated=(date)=>candidateRow({uri:'urn:warpcore:official_html:deepseek_updates:'+encodeURIComponent(rollingUrl+'#date-'+date),
+  source_type:'official_html',source_id:'deepseek_updates',actor:'DeepSeek',text:'Dated fixture update '+date,
+  created_at:date+'T12:00:00Z',links:[rollingUrl]});
+ const firstDate=await dated('2026-12-22'),nextDate=await dated('2026-12-23'),repeatDate=await dated('2026-12-22');
+ assert.equal(firstDate.story_key,repeatDate.story_key);
+ assert.notEqual(firstDate.story_key,nextDate.story_key);
+ await q('select public.warpcore_ingest($1)',[[firstDate,nextDate,repeatDate]]);
+ await q(`insert into public.warpcore_publications(account_did,story_key,state,record_payload,record_key,content_hash,prepared_at)
+ values($1,$2,'published','{}',right($2,13),$2,'2024-01-01')`,[account,firstDate.story_key]);
+ const [{repeated}]=await q("select agent_verification.exact_repeat($1,public.warpcore_curator_snapshot($1)->'evidence') repeated",[nextDate.story_key]);
+ assert.equal(repeated,false,'trusted distinct rolling changelog dates must not collapse into one story');
+
+ const exactConflict=make(36,'Same canonical X2 link under an alternate key',releasesNow[0].sourceUrl);
+ await seed(exactConflict);
+ assert.equal((await q("select agent_verification.exact_repeat($1,public.warpcore_curator_snapshot($1)->'evidence') repeated",[exactConflict.id]))[0].repeated,true);
+ const nativeSubject='at://did:plc:fixtureabcdefghijklmnop/app.bsky.feed.post/nativeoriginal';
+ const nativeEarlier=make(37,'First capture of the native record','https://publisher.example/news/native');
+ await seed(nativeEarlier);
+ await q('update public.warpcore_candidates set native_uri=$2 where story_key=$1',[nativeEarlier.id,nativeSubject]);
+ await q(`insert into public.warpcore_publications(account_did,story_key,state,record_payload,record_key,content_hash,prepared_at)
+ values($1,$2,'published','{}',right($2,13),$2,'2024-01-01')`,[account,nativeEarlier.id]);
+ const [{nativeRepeat}]=await q('select agent_verification.exact_repeat($1,$2) as "nativeRepeat"',[key(38),
+  [{url:'https://other.example/different-url',nativeUri:nativeSubject}]]);
+ assert.equal(nativeRepeat,true,'same original record identity survives URL changes');
+
  await db.exec('set role anon');await assert.rejects(()=>q('select public.warpcore_shadow_paged_link_history($1,null,0)',[runId]),/permission/);
  console.log('PASS source-link selection and bounded over-limit history; exact omitted-URL dedup, full hash drift, one attempt, unchanged guarded sender');
 }finally{await db.close();}

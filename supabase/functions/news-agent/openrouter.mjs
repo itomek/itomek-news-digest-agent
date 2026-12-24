@@ -1,3 +1,4 @@
+import {CURRENT_BATCH_POLICY_VERSION,projectCurrentBatch} from './current-batch.mjs';
 import {approvedRuntimeModel} from './approved-runtime-models.mjs';
 import {requestProfileForModel} from './model-profiles.mjs';
 import {DISCOVERY_RATING_CODES,isKeyedCodedRankingFormat,isKeyedRankedDiscoveryFormat,isRankedDiscoveryFormat,matchesDiscoveryFormat,validateProviderPolicy,validateReasoningControl} from './review-contract.mjs';
@@ -153,14 +154,28 @@ function parseResult(data,request,ids,reservation){
 export function validateReviewProvider(provider){
  try{return validateProviderPolicy(provider);}catch{fail('unsupported_request');}
 }
-export function serializeReviewBody(request,{onePassHeadlines=false}={}){
+export function serializeReviewBody(request,{onePassHeadlines=false,currentBatchOnly=false}={}){
  if(Object.hasOwn(request,'reasoning')){try{validateReasoningControl(request.reasoning);}catch{fail('unsupported_request');}}
  const provider=Object.hasOwn(request,'provider')?validateReviewProvider(request.provider):{allow_fallbacks:false,require_parameters:true};
+ let input;
+ if(onePassHeadlines||currentBatchOnly){
+  try{input=JSON.parse(request.messages?.[1]?.content);}catch{fail('unsupported_request');}
+  if(!input||typeof input!=='object'||Array.isArray(input))fail('unsupported_request');
+ }
+ if(currentBatchOnly||input?.policyVersion===CURRENT_BATCH_POLICY_VERSION){
+  if(input.policyVersion!==CURRENT_BATCH_POLICY_VERSION||Object.keys(input).some(key=>!['policyVersion','currentBatch','candidates'].includes(key)))fail('unsupported_request');
+  try{
+   if(JSON.stringify(input.currentBatch)!==JSON.stringify(projectCurrentBatch(input.currentBatch)))fail('unsupported_request');
+  }catch{fail('unsupported_request');}
+ }
  if(onePassHeadlines){
   const approved=approvedRuntimeModel(request.model);
   const profile=approved&&requestProfileForModel(request.model,approved.discoveryProfileVersion);
-  let history;try{history=JSON.parse(request.messages?.[1]?.content).priorCoverage;}catch{fail('unsupported_request');}
-  if(!profile||JSON.stringify(provider)!==JSON.stringify(profile.provider)||typeof history?.snapshotHash!=='string'||!/^[a-f0-9]{64}$/.test(history.snapshotHash)||!Array.isArray(history.entries))fail('unsupported_request');
+  if(!profile||JSON.stringify(provider)!==JSON.stringify(profile.provider))fail('unsupported_request');
+  if(input.policyVersion!==CURRENT_BATCH_POLICY_VERSION){
+   const history=input.priorCoverage;
+   if(typeof history?.snapshotHash!=='string'||!/^[a-f0-9]{64}$/.test(history.snapshotHash)||!Array.isArray(history.entries))fail('unsupported_request');
+  }
   // Keep the fixed provider and data-retention policy. Do not let an old
   // reference price reject an otherwise eligible headline request.
   delete provider.max_price;
@@ -173,7 +188,7 @@ export async function reviewWithOpenRouter(request,config={},fetcher){
  const ids=validate(request,config,fetcher);
  const timeoutMs=config.timeoutMs??10000,maxResponseBytes=config.maxResponseBytes??200000;
  if(!boundedInteger(timeoutMs,60000)||!boundedInteger(maxResponseBytes,200000))fail('invalid_limits');
- const body=serializeReviewBody(request,{onePassHeadlines:config.onePassHeadlines===true});
+ const body=serializeReviewBody(request,{onePassHeadlines:config.onePassHeadlines===true,currentBatchOnly:config.currentBatchOnly===true});
  const pinnedRequest={model:request.model,response_format:structuredClone(request.response_format),...(Object.hasOwn(config,'expectedProvider')?{expectedProvider:config.expectedProvider}:{})};
  const pinnedReservation={maxCostCredits:config.reservation.maxCostCredits};
  const controller=new AbortController();let timer,httpDiagnostics={};

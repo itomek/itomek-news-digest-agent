@@ -1,3 +1,4 @@
+import {CURRENT_BATCH_POLICY_VERSION} from './current-batch.mjs';
 /** Versioned editorial guidance, not a keyword classifier or publication permission. */
 export const POLICY_VERSION = "2026-11-21.1";
 
@@ -58,12 +59,12 @@ export const EDITORIAL_POLICY = deepFreeze({
   ]
 });
 
-export function buildEditorialInstructions() {
+export function buildEditorialInstructions({currentBatchOnly=false}={}) {
   return [
-    `Warp Core editorial policy ${POLICY_VERSION}`,
+    `Warp Core editorial policy ${currentBatchOnly?CURRENT_BATCH_POLICY_VERSION:POLICY_VERSION}`,
     EDITORIAL_POLICY.purpose,
     ...Object.entries(EDITORIAL_POLICY)
       .filter(([, value]) => Array.isArray(value))
-      .map(([section, rules]) => `${section}:\n${rules.map((rule) => `- ${rule}`).join("\n")}`)
+      .map(([section, rules]) => `${section}:\n${rules.map((rule) => `- ${currentBatchOnly&&rule.startsWith("Read all published")?"Compare events within the current discovery run using the candidates and earlier selections supplied in this request. Earlier selections are leads. Choose one representative when several candidates describe the same event and allow a materially new development. Durable exact-repeat checks across syncs are handled outside the model.":rule}`).join("\n")}`)
   ].join("\n\n");
 }

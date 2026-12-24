@@ -40,6 +40,7 @@ export async function handleAgent(req,config={},service={}){
   const result=await service.runInvocation(runId);
   if(!result||!['advanced','busy','deferred','disabled'].includes(result.status))throw Error('Invalid result');
   const summary={mode:'shadow',status:result.status,runId};
+ if(result.status==='deferred'&&result.reason==='current_batch_capacity')summary.reason=result.reason;
   if(result.status==='advanced'){
    const state=result.state;
    if(!state||!['scan','review','reviewing','uncertain','complete','deferred'].includes(state.phase))throw Error('Invalid state');

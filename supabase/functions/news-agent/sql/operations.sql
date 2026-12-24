@@ -134,7 +134,7 @@ create trigger warpcore_health_progress after insert or update on public.warpcor
 -- END RELIABILITY HEALTH PROGRESS
 create function public.warpcore_agent_health() returns jsonb
 language plpgsql security definer set search_path='' as $$
-declare verifier_enabled boolean:=false;submit_enabled boolean:=false;downstream_busy boolean;eligible_rows jsonb:='[]'::jsonb;active_discovery uuid[];stages jsonb;operational jsonb;verification_outcomes jsonb;recent_acquisition_failures bigint;recent_draft_rejections bigint;blocked_jobs bigint;stage_stalled bigint;stage_pending bigint; policy shadow_agent.spending_policy;latest jsonb;phases jsonb;coverage jsonb;costs jsonb;daily jsonb;queue jsonb;sources jsonb;pubs jsonb;attention jsonb:='[]'::jsonb;verifier_uncertain bigint;attempt_uncertain bigint;handoff_pending bigint;handoff_deferred bigint;active_model jsonb;minimum_required numeric;
+declare producer_enabled boolean;current_batch_policy boolean;verifier_enabled boolean:=false;submit_enabled boolean:=false;downstream_busy boolean;eligible_rows jsonb:='[]'::jsonb;active_discovery uuid[];stages jsonb;operational jsonb;verification_outcomes jsonb;recent_acquisition_failures bigint;recent_draft_rejections bigint;blocked_jobs bigint;stage_stalled bigint;stage_pending bigint; policy shadow_agent.spending_policy;latest jsonb;phases jsonb;coverage jsonb;costs jsonb;daily jsonb;queue jsonb;sources jsonb;pubs jsonb;attention jsonb:='[]'::jsonb;verifier_uncertain bigint;attempt_uncertain bigint;handoff_pending bigint;handoff_deferred bigint;active_model jsonb;minimum_required numeric;
 begin
  select * into policy from shadow_agent.spending_policy where singleton;
  active_model:=shadow_agent.active_runtime_model();minimum_required:=(active_model->>'maxCostCredits')::numeric;
@@ -172,13 +172,21 @@ begin
  if to_regclass('shadow_agent.verification_settings') is not null then
   select coalesce((to_jsonb(v)->>'enabled')::boolean,false),coalesce((to_jsonb(v)->>'submit_enabled')::boolean,false) into verifier_enabled,submit_enabled from shadow_agent.verification_settings v where singleton;
  end if;
+ select coalesce(p.enabled,false),coalesce(to_jsonb(p)->>'policy_version'='2026-12-24.1',false)
+ into producer_enabled,current_batch_policy from shadow_agent.producer_settings p where singleton;
  downstream_busy:=exists(select 1 from public.warpcore_curator_inbox where state in ('pending','leased')) or exists(select 1 from public.warpcore_publications where state in ('prepared','sending','uncertain','manual_review'));
  -- The canonical selector is read-only and authoritative for eligible unclaimed
  -- decisions. It returns the next eligible item, so this is a lower-bound count.
  if to_regprocedure('shadow_agent.next_verification_candidate()') is not null then
   select coalesce(jsonb_agg(to_jsonb(c)),'[]'::jsonb) into eligible_rows from shadow_agent.next_verification_candidate() c;
  end if;
- with work as (
+ with verification_work as (
+  select j.* from shadow_agent.verification_jobs j
+  left join shadow_agent.runs parent on parent.id::text=to_jsonb(j)->>'ranking_run_id'
+  where (j.status='pending' and (not coalesce(current_batch_policy,false) or parent.state->>'policyVersion'='2026-12-24.1')
+   or j.status='verified' and j.handoff_status='pending')
+   and not coalesce((to_jsonb(j)->>'quarantined')::boolean,false)
+ ), work as (
   select 'discovery' stage,coalesce(p.progressed_at,(r.state->>'scanStartedAt')::timestamptz) progress,
    coalesce(p.created_at,(r.state->>'scanStartedAt')::timestamptz) oldest,false unclaimed
   from shadow_agent.runs r left join shadow_agent.health_progress p on p.entity='runs' and p.entity_id=r.id::text
@@ -186,10 +194,9 @@ begin
   union all
   select case when j.status='verified' then 'handoff' else 'verification' end,
    greatest(p.progressed_at,rp.progressed_at),coalesce(p.created_at,rp.created_at),false
-  from shadow_agent.verification_jobs j
+  from verification_work j
   left join shadow_agent.health_progress p on p.entity='verification_jobs' and p.entity_id=to_jsonb(j)->>'id'
   left join shadow_agent.health_progress rp on rp.entity='runs' and rp.entity_id=to_jsonb(j)->>'child_run_id'
-  where (j.status='pending' or (j.status='verified' and j.handoff_status='pending')) and not coalesce((to_jsonb(j)->>'quarantined')::boolean,false)
   union all
   select 'verification',coalesce(k.finalized_at,p.progressed_at,(r.state->>'scanStartedAt')::timestamptz),coalesce(k.finalized_at,p.created_at,(r.state->>'scanStartedAt')::timestamptz),true
   from jsonb_array_elements(eligible_rows) c left join shadow_agent.runs r on r.id::text=c->>'ranking_run_id'
@@ -207,12 +214,13 @@ begin
    case when n.stage='discovery' and not coalesce((select enabled from shadow_agent.producer_settings where singleton),false) then 'paused'
     when n.stage in ('verification','handoff') and (not coalesce((select enabled from shadow_agent.producer_settings where singleton),false) or not coalesce(verifier_enabled,false) or (n.stage='handoff' and not coalesce(submit_enabled,false))) then 'paused'
     when n.stage in ('verification','handoff') and downstream_busy then 'waiting'
-    when n.stage='discovery' and verifier_enabled and (jsonb_array_length(eligible_rows)>0 or exists(select 1 from shadow_agent.verification_jobs j where j.status='pending' or (submit_enabled and j.status='verified' and j.handoff_status='pending'))) and not exists(select 1 from shadow_agent.runs r where r.state->>'phase'='scan') then 'waiting' else null end blocked
+    when n.stage='discovery' and verifier_enabled and (jsonb_array_length(eligible_rows)>0 or exists(select 1 from verification_work j where j.status='pending' or (submit_enabled and j.status='verified'))) and not exists(select 1 from shadow_agent.runs r where r.state->>'phase'='scan') then 'waiting' else null end blocked
   from stage_names n left join work w using(stage) group by n.stage
  ) select jsonb_object_agg(stage,jsonb_build_object('backlogCount',backlog,'oldestWorkAt',oldest,'latestProgressAt',latest_progress,'unclaimedCount',unclaimed_count,'unclaimedCountIsLowerBound',true,'stalledCount',case when blocked is null then aged else 0 end,
  'state',case when backlog=0 then 'healthy_quiet' when blocked is not null then blocked when aged>0 then 'stalled' when latest_progress is null then 'waiting' else 'progressing' end)),sum(case when blocked is null then aged else 0 end),sum(backlog)
  into stages,stage_stalled,stage_pending from counts;
- -- Terminal acquisition failures are observations of selected work, not editorial skips.
+ -- Acquisition and comparison preflight failures are terminal observations,
+ -- distinct from editorial skips and successful activity on other stages.
  -- Only known recent progress clocks enter the 24h window; unknown clocks stay explicit.
  with observed as(
  select j.status,to_jsonb(j)->>'outcome_reason' reason,
@@ -222,7 +230,13 @@ begin
  from shadow_agent.verification_jobs j left join shadow_agent.runs r on r.id::text=to_jsonb(j)->>'child_run_id'
  left join shadow_agent.health_progress p on p.entity='verification_jobs' and p.entity_id=to_jsonb(j)->>'id'
  left join shadow_agent.health_progress rp on rp.entity='runs' and rp.entity_id=to_jsonb(j)->>'child_run_id'
- ), classified as(select *,reason in ('source_timeout','source_http_failure','source_response_size_limit','source_transport_failure','source_parser_failure','source_destination_mismatch','source_unsupported_content_type','source_empty_body','source_invalid_encoding','source_unavailable') acquisition from observed)
+ ), classified as(select *,reason in (
+  'source_timeout','source_http_failure','source_response_size_limit','source_transport_failure',
+  'source_parser_failure','source_destination_mismatch','source_unsupported_content_type',
+  'source_empty_body','source_invalid_encoding','source_unavailable','snapshot_unavailable',
+  'history_unavailable','history_lock_contention','current_batch_unavailable','current_batch_capacity',
+  'verification_input_invalid'
+ ) acquisition from observed)
  select jsonb_build_object(
  'recentAcquisitionFailureCount',count(*) filter(where status='deferred' and acquisition and observed_at>clock_timestamp()-interval '24 hours'),
  'acquisitionFailureUnknownTimeCount',count(*) filter(where status='deferred' and acquisition and observed_at is null),
@@ -231,6 +245,10 @@ begin
  'heldJobCount',count(*) filter(where held),'blockedJobCount',count(*) filter(where blocked or status='uncertain'),
  'heldJobsWithoutProgressCount',count(*) filter(where held and observed_at is null)) into verification_outcomes from classified;
  recent_acquisition_failures:=(verification_outcomes->>'recentAcquisitionFailureCount')::bigint;
+ if producer_enabled and verifier_enabled and recent_acquisition_failures>0
+  and stages->'verification'->>'state' not in ('paused','stalled') then
+  stages:=jsonb_set(stages,'{verification,state}','"degraded"');
+ end if;
  recent_draft_rejections:=(verification_outcomes->>'recentDraftRejectionCount')::bigint;
  blocked_jobs:=(verification_outcomes->>'blockedJobCount')::bigint;
  operational:=jsonb_build_object('state',case when stage_stalled>0 then 'stalled'

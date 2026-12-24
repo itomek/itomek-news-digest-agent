@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {randomUUID,createHash} from 'node:crypto';
 import {PGlite} from '@electric-sql/pglite';
+import {deterministicTid} from '../supabase/functions/_shared/publishing.mjs';
 import {sendPrepared,reconcile} from '../supabase/functions/_shared/sender.mjs';
 import {newPagedShadowRun,runPagedShadowInvocation} from '../supabase/functions/news-agent/paged-runtime.mjs';
 const db=new PGlite(),model='openai/gpt-oss-120b',account='did:plc:pfq2p7n2oiiy2k4pv6xnsgdk';
@@ -25,6 +26,10 @@ async function review(stories,{changeHistory,skip=[],enabled=true,articleFetcher
   assert.ok(!body.includes('The publisher opened access'));
   const transmitted=JSON.parse(body);
   const {priorCoverage,candidates}=JSON.parse(transmitted.messages[1].content);
+  if(candidates.some(candidate=>candidate.sourceUrl.includes('/releases/tag/'))){
+   assert.match(transmitted.messages[0].content,/verify means investigate through full verification/);
+   assert.match(transmitted.messages[0].content,/When both are in this batch/);
+  }
   assert.equal(Object.hasOwn(transmitted.provider,'max_price'),!enabled,'Reservation hash uses the actual wire form');
   if(enabled){assert.ok(Array.isArray(priorCoverage.entries));historyHash=priorCoverage.snapshotHash;coverage=priorCoverage;}
   else assert.equal(priorCoverage,undefined);
@@ -49,6 +54,7 @@ try{
  await load('../supabase/migrations/20261123172000_warpcore_one_pass_headlines.sql');
  await load('../supabase/migrations/20261123193500_warpcore_optional_article_excerpt.sql');
  await load('../supabase/migrations/20261203003000_warpcore_bounded_prior_coverage.sql');
+ await load('../supabase/migrations/20261224190000_warpcore_release_relay_guard.sql');
  const first=make(1,'新 Release from the publisher\nThis description must not appear.'),unwanted=make(2,'Unrelated copy');
  const {runId,historyHash}=await review([first,unwanted],{skip:[unwanted.id]});
  const [post]=await read();assert.equal(post.story_key,first.id);assert.equal(post.state,'prepared');assert.ok(post.approved_at);
@@ -129,10 +135,43 @@ try{
  // cannot create an additional reserved/dispatched attempt for this review.
  await oldDuplicate.invoke();
  assert.equal((await q('select count(*)::int n from shadow_agent.attempts where run_id=$1',[oldDuplicate.runId]))[0].n,1);
- const distinct=make(11,'New independent release beyond the old history limit');
+ const distinct=make(11,'Apollo 11');
  await review([distinct]);
  assert.equal((await read()).find(row=>row.story_key===distinct.id)?.state,'prepared');
 
+ // Synthetic verify votes confirm each real candidate survives selection for
+ // the full verifier. Older workers can still send exact legacy drafts, so
+ // test the server-side guard separately from the new renderer.
+ const releases=[
+  make(12,'agent-pkg-gaia-v0.3.14\nFlagship agent 0.3.14','https://github.com/amd/gaia/releases/tag/agent-pkg-gaia-v0.3.14'),
+  make(13,'v2.1.353\nSkills from MCP servers are now generally available','https://github.com/anthropics/claude-code/releases/tag/v2.1.353'),
+  make(14,'v0.40.25-rc0: Add muse-glimmer-1.5 (#20680)','https://github.com/ollama/ollama/releases/tag/v0.40.25-rc0'),
+  make(15,'v0.40.25: Add muse-glimmer-1.5 (#20680)','https://github.com/ollama/ollama/releases/tag/v0.40.25'),
+  make(16,'Headline: Claude Code v2.1.353','https://example.com/version-headline'),
+  make(17,'Changes to the Vulkan backend','https://github.com/ggml-org/llama.cpp/pull/12535'),
+ ];
+ for(let start=0;start<releases.length;start+=2){
+  const batch=releases.slice(start,start+2);
+  const {runId:releaseRun}=await review(batch);
+  const stored=await q("select decision->>'action' as action from shadow_agent.decisions where run_id=$1 order by ordinal",[releaseRun]);
+  assert.deepEqual(stored,batch.map(()=>({action:'verify'})),'no release decision is lost after a blocked relay');
+  for(const entry of batch){
+   const [{proof}]=await q("select shadow_agent.source_link_capture($1,$2,public.warpcore_curator_snapshot($2)->>'evidence_hash') as proof",[releaseRun,entry.id]);
+   assert.ok(proof,'the legacy candidate satisfies upstream quote/provenance gates');
+   const createdAt=new Date().toISOString();
+   const prefix=entry.discoveryText.split('\n')[0]+'\n\n';
+   const text=prefix+entry.sourceUrl;
+   const record={$type:'app.bsky.feed.post',text,createdAt,facets:[{
+    index:{byteStart:Buffer.byteLength(prefix),byteEnd:Buffer.byteLength(text)},
+    features:[{$type:'app.bsky.richtext.facet#link',uri:entry.sourceUrl}]
+   }]};
+   const relay={storyKey:entry.id,record,recordKey:deterministicTid(entry.id,createdAt),
+    contentHash:createHash('sha256').update(text).digest('hex')};
+   const [{admitted}]=await q('select shadow_agent.admit_source_link($1,$2,$3,$4) as admitted',[releaseRun,entry.id,createdAt,relay]);
+   assert.equal(admitted,false,entry.discoveryText);
+  }
+ }
+ assert.ok(!(await read()).some(row=>releases.some(entry=>entry.id===row.story_key)),'the release fixture produces no public record');
  await db.exec('set role anon');await assert.rejects(()=>q('select public.warpcore_shadow_paged_link_history($1,null,0)',[runId]),/permission/);
  console.log('PASS source-link selection and bounded over-limit history; exact omitted-URL dedup, full hash drift, one attempt, unchanged guarded sender');
 }finally{await db.close();}

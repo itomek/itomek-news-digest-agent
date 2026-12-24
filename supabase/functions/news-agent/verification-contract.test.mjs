@@ -183,3 +183,30 @@ test('V8 adds one trusted server clock with UTC windows and snapshots V7 under c
  for(const literal of ['Current UTC time is 2026-11-17T13:15:00.000Z','2026-11-10 through 2026-11-17','2026-11-10T13:15:00.000Z through 2026-11-17T13:20:00.000Z','not training-knowledge dates','does not establish factual support'])assert.ok(r.messages[0].content.includes(literal));
  const schema=r.response_format.json_schema.schema,p=schema.properties.result.anyOf.find(b=>b.properties.action.enum[0]==='approve').properties.publicationDate;assert.ok(schema.$defs[p.$ref.split('/').at(-1)].enum.includes('2026-11-11'));
 });
+
+test('a substantial verified release can publish a descriptive summary, but a version label cannot',async()=>{
+ const {projectVerificationInput}=await import('./verification-contract.mjs');
+ const {input}=await fixture();
+ const url='https://github.com/lemonade-sdk/lemonade/releases/tag/v3.1.4';
+ const notes='The engine now runs inference offline on RISC-V laptops. The release supports the Example X2 processor.';
+ const payload={html_url:url,tag_name:'v3.1.4',draft:false,prerelease:false,published_at:'2026-11-16T12:00:00Z',body:notes};
+ input.evidence[0].url=url;
+ input.evidence[0].text='v3.1.4';
+ Object.assign(input.sources[0],{url,body:JSON.stringify(payload),contentSha256:await digest(JSON.stringify(payload)),
+  captureKind:'github-release-v1',fetchedUrl:'https://api.github.com/repos/lemonade-sdk/lemonade/releases/tags/v3.1.4'});
+ const request=buildVerificationRequest(input,{model:'openai/gpt-oss-120b',maxOutputTokens:4096});
+ assert.match(request.messages[0].content,/substantial user-facing change supported by the actual release notes/);
+ const {quoteRoles}=projectVerificationInput(input).sources[0];
+ const wire={action:'approve',editorial:{political:false,summary:'The engine now runs offline on RISC-V laptops.',
+  whyItMatters:'Supports the Example X2 processor.',change:'The release adds offline RISC-V support.',evidenceIds:['e1']},
+  publicationDate:'2026-11-16',scopeReason:'Relevant local inference capability.',changeReason:'Adds offline RISC-V inference.',
+  dedupReason:'A new release development.',supports:{summary:quoteRoles.content[0],whyItMatters:quoteRoles.content[0],
+   change:quoteRoles.content[0],publicationDate:quoteRoles.publicationDate[0]}};
+ const verified=await validateVerificationResult(wire,input);
+ assert.equal(verified.action,'approve');
+ assert.match(verified.editorial.summary,/offline on RISC-V laptops/);
+ for(const summary of ['v3.1.4','Build b12535','agent-pkg-example-v3.1.4']){
+  const versionOnly={...wire,editorial:{...wire.editorial,summary}};
+  await assert.rejects(validateVerificationResult(versionOnly,input),error=>error.code==='verification_post_unpublishable');
+ }
+});

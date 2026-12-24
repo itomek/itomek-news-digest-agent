@@ -19,6 +19,24 @@ function equal(a,b){if(Array.isArray(b))return Array.isArray(a)&&a.length===b.le
 const integer=(n,max)=>Number.isSafeInteger(n)&&n>0&&n<=max;
 const validIdentity=(s,max)=>typeof s==='string'&&s.trim()===s&&s.length>0&&s.length<=max&&!/\p{Cc}/u.test(s);
 const fail=(code,outcome='not_started',usage,audit)=>{const e=new OpenRouterAttemptError(code,outcome,usage);if(audit)e.completionAudit=audit;throw e;};
+// Reservation hashing and transport share these exact HTTP bytes.
+export function serializeVerificationBody(request,{currentBatchOnly=false}={}){
+ let wire=request;
+ if(currentBatchOnly&&request.model==='google/gemma-4-26b-a4b-it'
+  &&request.response_format?.json_schema?.name==='primary_evidence_verification_v8'){
+  const approved=approvedRuntimeModel(request.model);
+  const profile=requestProfileForModel(approved.model,approved.discoveryProfileVersion);
+  if(!equal(request.provider,profile.provider))fail('unsupported_request');
+  // Current PrimeIntellect BF16 completion rate. The provider, prompt and
+  // request ceilings, and per-job reservation keep their approved values.
+  const provider={...request.provider,max_price:{...request.provider.max_price,completion:.36}};
+  wire={...request,provider};
+ }
+ const body=JSON.stringify({...wire,stream:false});
+ if(encoder.encode(body).length>750000)fail('request_too_large');
+ return body;
+}
+
 async function validate(request,config,fetcher){
  if(config.enabled!==true)fail('disabled');
  const approved=approvedRuntimeModel(request?.model);if(!approved)fail('unsupported_request');
@@ -34,7 +52,7 @@ async function validate(request,config,fetcher){
  let canonical,raw;try{raw=version!==V2_VERIFICATION_REQUEST_PROFILE_VERSION?reconstructVerificationInput(input,{version}):input;for(const source of raw.sources){const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(source.body))),b=>b.toString(16).padStart(2,'0')).join('');if(digest!==source.contentSha256)fail('invalid_messages');}canonical=buildVerificationRequest(raw,{model:approved.model,maxOutputTokens:request.max_tokens,version});}catch{fail('invalid_messages');}
  if(!equal(request.messages,canonical.messages)||!equal(request.response_format,canonical.response_format))fail('invalid_messages');
  if(approved.provider==='Cerebras'){try{assertCerebrasSchemaCompatibility(request.response_format.json_schema.schema);}catch{fail('invalid_messages');}}
- const body=JSON.stringify({...request,stream:false});if(encoder.encode(body).length>750000)fail('request_too_large');
+ const body=serializeVerificationBody(request,{currentBatchOnly:config.currentBatchOnly===true});
  return {body};
 }
 async function readBounded(response,maxBytes,signal){

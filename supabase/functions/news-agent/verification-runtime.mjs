@@ -6,7 +6,7 @@ import {isApprovedPrimarySourceUrl} from './primary-source-policy.mjs';
 import {approvedRuntimeModel,DEFAULT_RUNTIME_MODEL} from './approved-runtime-models.mjs';
 import {OpenRouterAttemptError,sanitizedHttpDiagnostics} from './openrouter.mjs';
 import {buildVerificationRequest,validateVerificationResult,boundedVerificationAuditResult,VerificationValidationError,VERIFICATION_PUBLIC_REASONS} from './verification-contract.mjs';
-import {verifyWithOpenRouter,VERIFICATION_REQUEST_PROFILE_VERSION} from './verification-openrouter.mjs';
+import {serializeVerificationBody,verifyWithOpenRouter,VERIFICATION_REQUEST_PROFILE_VERSION} from './verification-openrouter.mjs';
 import {fetchNativeEvidence} from './native-verification.mjs';
 import {fetchCapturedEvidence} from './source-verification.mjs';
 import {POLICY_VERSION} from './policy.mjs';
@@ -136,7 +136,7 @@ export async function runVerificationInvocation({config={},rpc,modelFetcher,evid
   sourceStage='verification_input_invalid';
   input={storyKey:job.storyKey,evidenceHash:snapshot.evidence_hash,evidence,sources,...comparison,now:now()};
   request=buildVerificationRequest(input,{model:config.model,maxOutputTokens:config.maxOutputTokens});
-  requestSha256=await hash(JSON.stringify({...request,stream:false}));
+  requestSha256=await hash(serializeVerificationBody(request,{currentBatchOnly}));
  }catch(error){
   if(sourceStage==='history_unavailable'&&error?.code==='history_lock_contention')return finishDeferred('history_lock_contention');
   const sourceCodes=new Set(['timeout','http_failure','destination_mismatch','unsupported_content_type','response_size_limit','empty_body','invalid_encoding','transport_failure','parser_failure']);

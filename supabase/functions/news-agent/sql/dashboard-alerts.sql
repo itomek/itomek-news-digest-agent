@@ -9,7 +9,7 @@ language sql security definer set search_path='' as $$
  from (
   select a.code,a.changed_at,a.affected_count,case a.code
    when 'source_head_stale' then 'A news source has no recent check of its latest items.'
-   when 'verification_acquisition_failed' then 'Selected news could not acquire its source evidence before verification.'
+   when 'verification_acquisition_failed' then 'Selected news could not load source evidence or comparison context before verification.'
    when 'verification_draft_rejected' then 'A recently reviewed draft did not pass publication checks.'
    when 'verification_stalled' then 'News verification has stopped making progress.'
    when 'publication_stalled' then 'News publishing has stopped making progress.'

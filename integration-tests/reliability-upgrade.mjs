@@ -14,7 +14,7 @@ try {
  create function shadow_agent.enqueue_continuation() returns bigint language sql as 'select null::bigint';
  create table shadow_agent.runs(id uuid primary key,state jsonb,revision bigint default 0,lease_token uuid,lease_until timestamptz);
  create table shadow_agent.producer_slots(run_id uuid);create table shadow_agent.ranking_runs(finalized_at timestamptz,assessed_count bigint,selected_count int);
- create table shadow_agent.attempts(status text);create table shadow_agent.verification_jobs(id uuid primary key,child_run_id uuid,status text,handoff_status text);
+ create table shadow_agent.attempts(status text);create table shadow_agent.verification_jobs(id uuid primary key,child_run_id uuid,status text,handoff_status text,outcome_reason text);
  create table shadow_agent.verification_settings(singleton boolean,enabled boolean,submit_enabled boolean);
  create table public.warpcore_curator_inbox(id uuid primary key,story_key text,actor_kind text,state text,created_at timestamptz default now());
  create table public.warpcore_publications(id uuid primary key,story_key text,state text,prepared_at timestamptz default now(),last_checked_at timestamptz,remote_uri text);
@@ -29,7 +29,8 @@ try {
  let alerts=canonicalAlerts.replace(/code text primary key check\(code in \(([^\n]+)\)\),/,`code text primary key check(code in (${legacyCodes})),`);
  alerts=alerts.replace(extractFunction(canonicalAlerts,'shadow_agent.refresh_alerts').replace('create or replace function','create function'),()=>"create function shadow_agent.refresh_alerts() returns void language plpgsql security definer set search_path='' as $$begin return;end $$;");
  await db.exec(alerts);
- await db.exec(await read('dashboard-alerts.sql'));
+ const dashboard=await read('dashboard-alerts.sql');
+ await db.exec(dashboard.replace('Selected news could not load source evidence or comparison context before verification.','Selected news could not acquire its source evidence before verification.'));
  await db.exec(await read('notification-incidents.sql'));
  await db.exec(`insert into shadow_agent.budgets values(current_date,2,.5,.25,false);
  insert into shadow_agent.attempts values('uncertain');
@@ -45,6 +46,9 @@ try {
  const acl=()=>q(`select oid::text,proowner,proacl::text from pg_proc where oid in (${signatures.map(s=>`'${s}'::regprocedure`).join(',')}) order by oid`);
  const grants=await acl();
  const oldRefresh=(await q("select prosrc from pg_proc where oid='shadow_agent.refresh_alerts()'::regprocedure"))[0].prosrc;
+ const installedHealthBody=async()=>(await q("select prosrc from pg_proc where oid='public.warpcore_agent_health()'::regprocedure"))[0].prosrc;
+ const intendedHealthBody=extractFunction(operations,'public.warpcore_agent_health').split('$$')[1];
+ assert.notEqual(await installedHealthBody(),intendedHealthBody,'Catalog readback exposes an installed revision mismatch');
  const sql=await loadReliabilityUpgrade();
  // Missing stack must fail before changes and transactional execution must roll back.
  await db.exec('alter table shadow_agent.alert_requests rename to fixture_missing_alert_requests');
@@ -55,12 +59,28 @@ try {
  assert.equal((await q('select count(*)::int n from shadow_agent.health_progress'))[0].n,0,'No fabricated backfill of existing lifecycle clocks');
  assert.notEqual((await q("select prosrc from pg_proc where oid='shadow_agent.refresh_alerts()'::regprocedure"))[0].prosrc,oldRefresh,'Refresh function replaced');
  assert.deepEqual(await acl(),grants,'Function OIDs, ownership and explicit grants retained');
+ assert.equal(await installedHealthBody(),intendedHealthBody,'Readback matches the exact reviewed health function body');
  const health=(await q('select public.warpcore_agent_health() h'))[0].h;
  assert.equal(health.legacy,undefined);assert.ok(health.stages);assert.equal(health.costs.heldCredits,.5);
  for(const code of ['source_head_stale','verification_stalled','publication_stalled','curation_stalled']) await db.exec(`insert into shadow_agent.alert_state values('${code}',true,1,now())`);
  await db.exec('update shadow_agent.alert_settings set enabled=true');
  const active=(await q('select public.warpcore_agent_active_alerts() a'))[0].a;
  for(const code of ['source_head_stale','verification_stalled','publication_stalled','curation_stalled']) assert.ok(active.some(a=>a.code===code),code);
+ await db.exec(`update shadow_agent.producer_settings set enabled=true;
+ insert into shadow_agent.verification_settings values(true,true,true);
+ insert into public.warpcore_publications(id,story_key,state) values(gen_random_uuid(),'separate-headline','published');
+ insert into shadow_agent.verification_jobs(id,status,handoff_status,outcome_reason) values(gen_random_uuid(),'deferred','pending','current_batch_capacity');`);
+ await q('select shadow_agent.refresh_alerts()');
+ await q('select shadow_agent.refresh_alerts()');
+ const alertCode='verification_acquisition_failed';
+ const currentAlerts=(await q('select public.warpcore_agent_active_alerts() as a'))[0].a;
+ const acquisition=currentAlerts.find(a=>a.code===alertCode);
+ assert.equal(acquisition.message,'Selected news could not load source evidence or comparison context before verification.');
+ assert.deepEqual((await q("select level from public.system_logs where message='verification_acquisition_failed' order by id")).map(x=>x.level),['warn'],'Repeated refresh does not re-open the same alert');
+ await db.exec("update shadow_agent.health_progress set progressed_at=now()-interval '25 hours' where entity='verification_jobs'");
+ await q('select shadow_agent.refresh_alerts()');
+ assert.ok(!(await q('select public.warpcore_agent_active_alerts() as a'))[0].a.some(a=>a.code===alertCode));
+ assert.deepEqual((await q("select level from public.system_logs where message='verification_acquisition_failed' order by id")).map(x=>x.level),['warn','info'],'One open and one recovery use the existing alert lifecycle');
  await db.exec('drop function public.warpcore_agent_active_alerts()');
  await db.exec(sql);
  assert.equal((await q("select to_regprocedure('public.warpcore_agent_active_alerts()') is null absent"))[0].absent,true,'Optional dashboard remains absent');

@@ -45,3 +45,22 @@ test('malformed or over-budget optional excerpt still renders the title and orig
  const long={...source,text:'x'.repeat(215)};
  assert.deepEqual(renderer.sourceLinkDraft(long,'The new processor ships in stores across the US next month.'),renderer.sourceLinkDraft(long));
 });
+
+test('raw GitHub tag links require verification even with a descriptive title',()=>{
+ const tag='https://github.com/example/tool/releases/tag/v3.1.4';
+ const evidence={...source,url:tag,text:'v3.1.4 brings offline inference to a new device'};
+ assert.throws(()=>renderer.sourceLinkDraft(evidence),/requires full verification/);
+ assert.throws(()=>renderer.sourceLinkDraft({...evidence,url:tag+'/?source=rss'}),/requires full verification/);
+ assert.equal(renderer.sourceLinkDraft({...evidence,url:source.url}).text,evidence.text+'\n\n'+source.url);
+});
+test('publisher version and package labels are insufficient even when a snippet is available',()=>{
+ for(const text of ['Version 0.3.14','agent-pkg-gaia-v0.3.14','v2.1.353','Headline: v2.1.353','v0.40.25-rc0','Build b12535','Claude Code v2.1.353','v1.2.3 (release candidate)']){
+  assert.throws(()=>renderer.sourceLinkDraft({...source,text},'A release note from the publisher.'),/requires full verification/);
+ }
+});
+
+test('ordinary numbered headlines keep their exact publisher text',()=>{
+ for(const text of ['Apollo 11','Route 66','CUDA 13 adds support for new hardware']){
+  assert.equal(renderer.sourceLinkDraft({...source,text}).text,text+'\n\n'+source.url);
+ }
+});

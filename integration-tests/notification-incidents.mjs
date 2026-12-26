@@ -39,6 +39,28 @@ try{
   await fresh()({sourceObservations:[src([])]});
   assert.equal(mails.length,0,'no routine reminder or recovery mail');
 
+  const failedRun={error:'agent_run_failed'};
+  const workerRecovery={workerObservations:[{entity:'hosted-agent',resolved:['agent_run_failed']}]};
+  await fresh()(failedRun);
+  assert.equal(mails.length,0,'one worker failure does not page');
+  await age('hosted-agent');
+  assert.equal(await legacyClaim(),null,'time alone cannot convert a single failure into an outage');
+  await fresh()(workerRecovery);
+  assert.equal(mails.length,0,'a transient worker failure recovers silently');
+  await fresh()(failedRun);
+  await fresh()(failedRun);
+  assert.equal(mails.length,0,'immediate retries are not evidence of a sustained failure');
+  await age('hosted-agent');
+  await fresh()(failedRun);
+  assert.equal(mails.length,1);
+  assert.equal(mails[0].incident.class,'agent_run_failed');
+  assert.equal(mails[0].incident.event,'opened');
+  await fresh()(failedRun);
+  assert.equal(mails.length,1,'a confirmed outage does not page every turn');
+  await fresh()(workerRecovery);
+  assert.equal(mails[1].incident.event,'recovered');
+  mails.length=0;
+
   const two=[step('job-a','history_lock_contention'),step('job-b','history_lock_contention'),step('job-editorial','verification_post_unpublishable')];
   assert.equal((await fresh()({steps:two})).status,'suppressed','ordinary deferral/editorial skip is not an immediate page');
   await Promise.all(two.map(s=>age(s.jobId)));

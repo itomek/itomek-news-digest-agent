@@ -206,13 +206,41 @@ try {
   assert.equal((await scalar(a,'select shadow_agent.paged_begin($1,$2,$3,$4) as value',[paged,pagedLease,4,25])).state.phase,'complete');
   await query(observer,await fs.readFile(new URL('../supabase/functions/news-agent/sql/shadow-ranking.sql',import.meta.url),'utf8'));
   await query(observer,await fs.readFile(new URL('../supabase/functions/news-agent/sql/shadow-producer.sql',import.meta.url),'utf8'));
-  await query(observer,'update shadow_agent.producer_settings set enabled=true,run_limit_credits=1,policy_version=$1',[cfg.policyVersion]);
-  await query(observer,'select public.warpcore_ingest($1::jsonb)',[JSON.stringify([{uri:'fixture:simple-queue-concurrency',story_key:'f'.repeat(64),source_type:'rss',source_id:'fixture',actor:'fixture',text:'Synthetic new item for concurrent selector',source_created_at:new Date().toISOString(),source_url:'https://example.com/simple-queue',source_links:['https://example.com/simple-queue']}])]);
+  await query(observer,await fs.readFile(new URL('../supabase/migrations/20261226170000_warpcore_selector_indexes.sql',import.meta.url),'utf8'));
+  await query(observer,'update shadow_agent.producer_settings set enabled=true,run_limit_credits=1,policy_version=$1,first_seen_since=now()',[cfg.policyVersion]);
+  const held='2'.repeat(64),published='3'.repeat(64),eligible='f'.repeat(64);
+  const stories=[page[0].id,held,published,eligible].map(story_key=>({
+    uri:'fixture:selector-'+story_key,story_key,source_type:'rss',source_id:'fixture',actor:'fixture',
+    text:'Synthetic selector fixture',source_created_at:new Date().toISOString(),source_url:'https://example.com/'+story_key
+  }));
+  await query(observer,'select public.warpcore_ingest($1::jsonb)',[JSON.stringify(stories)]);
+  await query(observer,`insert into public.warpcore_publications(account_did,story_key,record_key,content_hash,record_payload,state)
+    values('did:plc:abcdefghijklmnopqrstuvwx',$1,'selector-test','hash','{}','published')`,[published]);
+  await query(observer,"insert into shadow_agent.candidates values($1,0,$2,'{}')",[second,held]);
+  assert.equal(await dispatch(b,remaining,secondLease),true);
+  assert.equal(await scalar(b,"select shadow_agent.settle($1,$2,'uncertain') as value",[remaining,secondLease]),true);
+
+  // Hold the candidate write after the selector inserts its run. PostgreSQL
+  // must cancel the whole statement, leaving no empty run to strand the retry.
+  const runCount=()=>scalar(observer,'select count(*) as value from shadow_agent.runs');
+  const beforeTimeout=await runCount();
+  await query(a,'begin; set local role none; lock table shadow_agent.candidates in share mode');
+  await query(b,"set statement_timeout='500ms'");
+  const timedOut=outcome(scalar(b,'select public.warpcore_shadow_select_run() as value'));
+  assert.equal(await waitsOnLock(bPid),true);
+  assert.equal((await timedOut).error?.code,'57014');
+  await query(a,'commit');
+  await query(b,"set statement_timeout='8s'");
+  assert.equal(await runCount(),beforeTimeout);
   await query(a,'begin');
   const selected=await scalar(a,'select public.warpcore_shadow_select_run() as value');assert.ok(selected);
   const selectorRace=outcome(scalar(b,'select public.warpcore_shadow_select_run() as value'));assert.equal(await waitsOnLock(bPid),true);
   await query(a,'commit');const selectedAgain=await selectorRace;assert.ifError(selectedAgain.error);assert.equal(selectedAgain.value,selected);
   assert.equal(await scalar(observer,'select count(*)::int as value from shadow_agent.producer_slots'),0);
+  assert.deepEqual((await query(observer,'select candidate_id from shadow_agent.candidates where run_id=$1',[selected])).rows,
+    [{candidate_id:eligible}],'Retry selects only fresh work, excluding assessed, held and published items');
+  assert.equal(await scalar(observer,"select status as value from shadow_agent.attempts where id=$1",[remaining]),'uncertain');
+  assert.equal(await dispatch(b,remaining,secondLease),false,'Unknown spend cannot be dispatched twice');
   const selectedClaims=await Promise.all([claim(a,selected),claim(b,selected)]);assert.equal(selectedClaims.filter(Boolean).length,1);
   // A finalizer races on the same run-row lock and cannot persist twice.
   const ranked=randomUUID();

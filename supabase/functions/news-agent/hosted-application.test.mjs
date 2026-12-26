@@ -101,6 +101,26 @@ test('skip-heavy queue still obeys twelve-step and elapsed-time bounds',async()=
  let reads=0;const slow=drainingVerifier([{status:'deferred',reason:'evidence_or_history_unavailable'},{status:'submitted'}],()=>reads++?11000:0);await slow.app(request());assert.equal(slow.calls(),1,'Remaining work stays queued when safe admission window ends');
 });
 
+test('worker recovery requires a successful final step, including a clean idle selector',async()=>{
+ for(const outcome of ['idle','busy','uncertain','selector-failed']){
+  let report,selections=0;
+  const app=createHostedApplication({...config,drain:true},{
+   bootstrapRpc:async name=>name==='warpcore_agent_authorization'?{enabled:true,producerToken:token}:{model:'google/gemma-4-26b-a4b-it',apiKey:'private-test-key',maxOutputTokens:4096,maxCostCredits:.036045,allowedSourceHosts:['example.com']},
+   createDiscoveryService:()=>({selectRun:async()=>{
+    if(outcome==='idle')return null;
+    if(!selections++)return '11111111-1111-4111-8111-111111111111';
+    if(outcome==='selector-failed')throw Error('timeout');
+    return null;
+   },runInvocation:async()=>({status:'advanced',state:{phase:'complete'}})}),
+   createVerifierService:()=>({runInvocation:async()=>({status:outcome})}),
+   notifyFailure:async value=>{report=value;return {status:'suppressed'};},
+  });
+  const response=await app(request());
+  assert.equal(response.status,outcome==='selector-failed'?502:200);
+  assert.deepEqual(report.workerObservations,outcome==='idle'?[{entity:'hosted-agent',resolved:['hosted_agent_unavailable','agent_run_failed']}]:[],outcome);
+ }
+});
+
 test('failure notification is delivered once per invocation and cannot stop queue processing',async()=>{
  for(const delivery of ['sent','failed','throws']){
   let notified=0,calls=0;const app=createHostedApplication({...config,drain:true},{bootstrapRpc:async name=>name==='warpcore_agent_authorization'?{enabled:true,producerToken:token}:{model:'google/gemma-4-26b-a4b-it',apiKey:'private-test-key',maxOutputTokens:4096,maxCostCredits:.036045,allowedSourceHosts:['example.com']},createDiscoveryService:()=>({selectRun:async()=>null}),createVerifierService:()=>({runInvocation:async()=>++calls===1?{status:'deferred',reason:'evidence_or_history_unavailable'}:{status:'idle'}}),notifyFailure:async report=>{notified++;assert.equal(report.steps.length,2);if(delivery==='throws')throw Error('private-password');return {status:delivery};}});

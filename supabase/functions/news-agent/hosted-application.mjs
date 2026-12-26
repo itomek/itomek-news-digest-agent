@@ -87,7 +87,19 @@ export function createHostedApplication(config,dependencies={}){
    const finish=async response=>{
     if(typeof dependencies.notifyFailure!=='function'||response.status===400||response.status===401)return response;
     let status='failed';
-    try{const body=await response.clone().json();const report=await dependencies.notifyFailure({steps:notificationSteps.length?notificationSteps:steps,error:body.error??(body.reason==='current_batch_capacity'?'agent_run_failed':undefined),httpStatus:response.status,workerObservations:notificationSteps.some(step=>['advanced','submitted','verified'].includes(step.status))?[{entity:'hosted-agent',resolved:['hosted_agent_unavailable','agent_run_failed']}]:[]});if(['sent','failed','timeout','unconfigured','suppressed'].includes(report?.status))status=report.status;}catch{}
+    try{
+     const body=await response.clone().json();
+     // Only the final step can confirm recovery. A failed selector can follow earlier progress.
+     const healthy=response.ok&&['idle','advanced','submitted','verified'].includes(body.status)
+       &&!['uncertain','deferred'].includes(body.phase);
+     const report=await dependencies.notifyFailure({
+      steps:notificationSteps.length?notificationSteps:steps,
+      error:body.error??(body.reason==='current_batch_capacity'?'agent_run_failed':undefined),
+      httpStatus:response.status,
+      workerObservations:healthy?[{entity:'hosted-agent',resolved:['hosted_agent_unavailable','agent_run_failed']}]:[],
+     });
+     if(['sent','failed','timeout','unconfigured','suppressed'].includes(report?.status))status=report.status;
+    }catch{}
     if(status==='suppressed')return response;
     return Response.json({...await response.json(),notification:{status}},{status:response.status});
    };

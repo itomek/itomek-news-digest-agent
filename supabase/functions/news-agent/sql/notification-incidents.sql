@@ -65,13 +65,14 @@ language plpgsql security definer set search_path=pg_catalog as $$
 declare r record; token uuid:=gen_random_uuid();
 begin
  -- Mail selection is independent of the durable per-entity observation lifecycle.
- -- A single source failure followed by silence never qualifies as persistence.
+ -- A single source or run failure followed by silence never qualifies as persistence.
  select i.*, policy.priority into r
  from warpcore_private.notification_incidents i
  cross join lateral (select case
   when i.active and i.event='opened' and
     (i.class in ('handoff_unconfirmed','invalid_handoff_claim','finish_unconfirmed') or
-     (i.domain='worker' and i.class in ('invalid_configuration','claim_unavailable','invalid_claim','source_or_persistence_failed','agent_run_failed','hosted_agent_unavailable'))) then 0
+     (i.domain='worker' and i.class in ('invalid_configuration','claim_unavailable','invalid_claim','source_or_persistence_failed','hosted_agent_unavailable')) or
+     (i.domain='worker' and i.class='agent_run_failed' and i.last_observed_at-i.first_observed_at>=interval '15 minutes')) then 0
   when i.active and i.event='opened' and i.class in
     ('reservation_unconfirmed','dispatch_unconfirmed','settlement_unconfirmed','paid_outcome_unknown','receipt_unconfirmed') then 1
   when i.domain='worker' and i.last_sent_at is not null

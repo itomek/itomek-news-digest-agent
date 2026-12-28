@@ -1,5 +1,5 @@
 import {CURRENT_BATCH_POLICY_VERSION,projectCurrentBatch} from './current-batch.mjs';
-import {fetchGithubReleaseEvidence} from './github-release-verification.mjs';
+import {fetchGithubReleaseEvidence,releaseEditorialDeferral} from './github-release-verification.mjs';
 import {createReviewPacket,approveReview} from '../_shared/curation.mjs';
 import {previewRecord} from '../_shared/publishing.mjs';
 import {isApprovedPrimarySourceUrl} from './primary-source-policy.mjs';
@@ -133,6 +133,10 @@ export async function runVerificationInvocation({config={},rpc,modelFetcher,evid
    sources.push(project(fetched,['evidenceId','url','contentSha256','fetchedAt','body']));
   }
   if(Date.now()-started>40000)throw Error();
+  if(comparison.currentBatch){
+   const deferrals=sources.map(source=>releaseEditorialDeferral(source,evidence.find(item=>item.id===source.evidenceId),comparison.currentBatch));
+   if(deferrals.length&&deferrals.every(Boolean))return finishDeferred('model_deferred',deferrals[0]);
+  }
   sourceStage='verification_input_invalid';
   input={storyKey:job.storyKey,evidenceHash:snapshot.evidence_hash,evidence,sources,...comparison,now:now()};
   request=buildVerificationRequest(input,{model:config.model,maxOutputTokens:config.maxOutputTokens});

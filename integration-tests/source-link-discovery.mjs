@@ -22,6 +22,15 @@ async function seed(...stories){
  return runId;
 }
 const read=async()=>q('select story_key,state,record_payload,approved_at,record_key,content_hash from public.warpcore_publications order by story_key');
+function directRelay(story,headline,createdAt){
+ const prefix=headline+'\n\n',text=prefix+story.sourceUrl;
+ const record={$type:'app.bsky.feed.post',text,createdAt,facets:[{
+  index:{byteStart:Buffer.byteLength(prefix),byteEnd:Buffer.byteLength(text)},
+  features:[{$type:'app.bsky.richtext.facet#link',uri:story.sourceUrl}]
+ }]};
+ return {storyKey:story.id,record,recordKey:deterministicTid(story.id,createdAt),contentHash:createHash('sha256').update(text).digest('hex')};
+}
+
 async function review(stories,{changeHistory,skip=[],enabled=true,articleFetcher}={}){
  const runId=await seed(...stories);let requests=0,historyHash,coverage;
  const invoke=()=>runPagedShadowInvocation({runId,config:{...cfg,allowedSourceHosts:['example.com']},articleFetcher,fetchPage:async({cursor})=>cursor?[]:stories,query:(sql,args)=>db.query(sql.replace(/shadow_agent\.(paged_link_[a-z]+)/,'public.warpcore_shadow_$1'),args).catch(error=>{console.error(sql,error.message);throw error;}),fetcher:async(_url,{body})=>{
@@ -162,14 +171,7 @@ try{
    const [{proof}]=await q("select shadow_agent.source_link_capture($1,$2,public.warpcore_curator_snapshot($2)->>'evidence_hash') as proof",[releaseRun,entry.id]);
    assert.ok(proof,'the legacy candidate satisfies upstream quote/provenance gates');
    const createdAt=new Date().toISOString();
-   const prefix=entry.discoveryText.split('\n')[0]+'\n\n';
-   const text=prefix+entry.sourceUrl;
-   const record={$type:'app.bsky.feed.post',text,createdAt,facets:[{
-    index:{byteStart:Buffer.byteLength(prefix),byteEnd:Buffer.byteLength(text)},
-    features:[{$type:'app.bsky.richtext.facet#link',uri:entry.sourceUrl}]
-   }]};
-   const relay={storyKey:entry.id,record,recordKey:deterministicTid(entry.id,createdAt),
-    contentHash:createHash('sha256').update(text).digest('hex')};
+   const relay=directRelay(entry,entry.discoveryText.split('\n')[0],createdAt);
    const [{admitted}]=await q('select shadow_agent.admit_source_link($1,$2,$3,$4) as admitted',[releaseRun,entry.id,createdAt,relay]);
    assert.equal(admitted,false,entry.discoveryText);
   }
@@ -312,6 +314,44 @@ try{
  const [{nativeRepeat}]=await q('select agent_verification.exact_repeat($1,$2) as "nativeRepeat"',[key(38),
   [{url:'https://other.example/different-url',nativeUri:nativeSubject}]]);
  assert.equal(nativeRepeat,true,'same original record identity survives URL changes');
+
+ // Replay retained feed entities against real admission after the current-batch migration.
+ await load('../supabase/migrations/20261228190000_warpcore_source_link_entities.sql');
+ const [{def}]=await q("select pg_get_functiondef('shadow_agent.admit_source_link(uuid,text,timestamptz,jsonb)'::regprocedure) as def");
+ assert.match(def,/agent_verification[.]exact_repeat/);
+ const retained=make(39,'Microsoft&#039;s OneDrive and SharePoint Team Now Codes With AI Agents');
+ const multibyte=make(40,'Researchers&#x2019; tool &amp; its new &#x1F9EA; benchmark');
+ const valid=[retained,multibyte];
+ const rejected=[
+  make(41,'Headline &#x3C;script&#x3E;'),
+  make(42,'Headline &#10; another line'),
+  make(43,'Headline https&#58;//other.example/'),
+  make(44,'&nbsp;&#118;2.1.353')
+ ];
+ await review(valid);
+ await review(rejected.slice(0,2));
+ const {runId:rejectedRun}=await review(rejected.slice(2));
+ const encodedVersion=rejected.at(-1);
+ const [{proof}]=await q("select shadow_agent.source_link_capture($1,$2,public.warpcore_curator_snapshot($2)->>'evidence_hash') as proof",[rejectedRun,encodedVersion.id]);
+ assert.ok(proof,'encoded version passes provenance before the render guard');
+ const createdAt=new Date().toISOString();
+ for(const attempted of ['\u00a0v2.1.353','v2.1.353']){
+  const relay=directRelay(encodedVersion,attempted,createdAt);
+  const [{admitted}]=await q('select shadow_agent.admit_source_link($1,$2,$3,$4) as admitted',[rejectedRun,encodedVersion.id,createdAt,relay]);
+  assert.equal(admitted,false,'encoded whitespace cannot bypass the SQL version guard');
+ }
+ const posts=(await read()).filter(row=>valid.some(entry=>row.story_key===entry.id));
+ assert.deepEqual(posts.map(row=>row.state),['prepared','prepared']);
+ assert.deepEqual(posts.map(row=>row.record_payload.text),[
+  "Microsoft's OneDrive and SharePoint Team Now Codes With AI Agents\n\n"+retained.sourceUrl,
+  'Researchers’ tool & its new 🧪 benchmark\n\n'+multibyte.sourceUrl
+ ]);
+ for(const [i,row] of posts.entries()){
+  const {byteStart,byteEnd}=row.record_payload.facets[0].index;
+  assert.equal(Buffer.from(row.record_payload.text).subarray(byteStart,byteEnd).toString(),valid[i].sourceUrl);
+ }
+ assert.equal((await q('select text from public.warpcore_candidates where story_key=$1',[retained.id]))[0].text,retained.discoveryText);
+ assert.ok(!(await read()).some(row=>rejected.some(entry=>entry.id===row.story_key)));
 
  await db.exec('set role anon');await assert.rejects(()=>q('select public.warpcore_shadow_paged_link_history($1,null,0)',[runId]),/permission/);
  console.log('PASS source-link selection and bounded over-limit history; exact omitted-URL dedup, full hash drift, one attempt, unchanged guarded sender');

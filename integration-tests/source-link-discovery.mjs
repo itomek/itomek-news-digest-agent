@@ -189,11 +189,21 @@ try{
  where state->>'storageKind'='paged-v1';`);
  await load('../supabase/migrations/20261224193000_warpcore_current_batch.sql');
  await q("update public.warpcore_publications set state='published' where state='prepared'");
- const enlarge=Array.from({length:800},(_,i)=>make(2000+i,'Pre-cutover historical evidence marker '+i));
+ const enlarge=Array.from({length:1200},(_,i)=>({
+  ...make(2000+i,'Pre-cutover historical evidence marker '+i+' '+'x'.repeat(550)),
+  sourceCreatedAt:'2024-01-01T00:00:00Z'
+ }));
  await seed(...enlarge);
+ const archiveKeys=enlarge.map(c=>c.id);
  await q(`insert into public.warpcore_publications(account_did,story_key,state,record_payload,record_key,content_hash,prepared_at)
  select $1,s,'published','{}'::jsonb,right(s,13),s,'2024-01-01'::timestamptz
- from unnest($2::text[]) s`,[account,enlarge.map(c=>c.id)]);
+ from unnest($2::text[]) s`,[account,archiveKeys]);
+ const [archive]=await q(`select count(*)::int rows,
+  sum(octet_length(c.text)+octet_length(c.source_url))::int bytes
+  from public.warpcore_publications p join public.warpcore_candidates c using(story_key)
+  where p.account_did=$1 and p.state='published' and p.story_key=any($2::text[])`,[account,archiveKeys]);
+ assert.ok(archive.rows>1090,'archive exceeds the production row baseline');
+ assert.ok(archive.bytes>582000,'archived candidate text and links exceed the old 500,000-byte limit and production baseline');
  const releasesNow=[
   make(30,'Project enables offline inference on the Example X2','https://github.com/lemonade-sdk/lemonade/releases/tag/v100.1.0'),
   make(31,'Project makes memory tuning available directly through its remote console','https://github.com/lemonade-sdk/lemonade/releases/tag/v100.1.1'),

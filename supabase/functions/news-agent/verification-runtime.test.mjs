@@ -198,7 +198,7 @@ test('current-batch release deferrals use no paid verification and create no rec
  const excerpt='The runner can now load one more model variant.';
  const prior={storyKey:'d'.repeat(64),url:repo+'v1.2.3-rc0',text:`v1.2.3-rc0: ${headline}\n${excerpt}`};
  for(const {url:releaseUrl,tag,bodyText,prerelease,entries,reason} of [
-  {url:'https://github.com/ggml-org/llama.cpp/releases/tag/b12345',tag:'b12345',bodyText:'A single commit updates a shader.',prerelease:true,entries:[],reason:'rolling_ci_build'},
+  {url:'https://github.com/ggml-org/llama.cpp/releases/tag/b13760',tag:'b13760',bodyText:'b13760: CUDA: pipeline quantized MoE MMQ (#34310)',prerelease:true,entries:[],reason:'rolling_ci_build'},
   {url:repo+'v1.2.3',tag:'v1.2.3',bodyText:`v1.2.3: ${headline}\n${excerpt}`,prerelease:false,entries:[prior],reason:'same_batch_release_repeat'},
  ]){
   const f=fixture(),rpc=f.rpc;
@@ -209,13 +209,37 @@ test('current-batch release deferrals use no paid verification and create no rec
    if(name==='warpcore_verification_batch')return {snapshotHash:historyHash,complete:true,entries};
    return rpc(name,args);
   };
-  f.evidenceFetcher=async()=>Response.json({html_url:releaseUrl,tag_name:tag,draft:false,prerelease,published_at:f.now(),author:{login:'github-actions[bot]'},body:excerpt});
+  const reads=[];
+  f.evidenceFetcher=async request=>{
+   reads.push(request);
+   if(tag==='b13760')return new Response(null,{status:404});
+   return Response.json({html_url:releaseUrl,tag_name:tag,draft:false,prerelease,published_at:f.now(),body:excerpt});
+  };
   const result=await run(f);
   assert.equal(result.status,'deferred');
   assert.equal(result.reason,'model_deferred');
   assert.equal(result.publishingEnabled,false);
   assert.deepEqual(f.events.map(event=>event.name),['warpcore_verification_claim','warpcore_verification_finish']);
   assert.equal(f.events.at(-1).args.p_reason,reason);
+  assert.equal(reads.length,tag==='b13760'?0:1);
+ }
+});
+test('an approved alternate source is still verified when a rolling build is present',async()=>{
+ const rollingUrl='https://github.com/ggml-org/llama.cpp/releases/tag/b13760';
+ for(const alternateInSameItem of [false,true]){
+  const f=fixture(),base=f.rpc;
+  f.currentBatchOnly=true;
+  f.config.allowedSourceHosts=['github.com','ir.amd.com'];
+  const rolling={...evidence,id:alternateInSameItem?evidence.id:'rss:rolling',url:rollingUrl,sourceLinks:alternateInSameItem?[url]:[rollingUrl]};
+  f.rpc=async(name,args)=>{
+   if(name==='warpcore_curator_snapshot')return {story_key:story,evidence_hash:evidenceHash,evidence:alternateInSameItem?[rolling]:[rolling,evidence]};
+   if(name==='warpcore_verification_batch')return {snapshotHash:historyHash,complete:true,entries:[]};
+   return base(name,args);
+  };
+  const result=await run(f);
+  assert.equal(result.status,'submitted');
+  assert.deepEqual(f.material.sources.map(source=>source.url),[url]);
+  assert.equal(f.events.filter(event=>event.name==='source_get').length,1);
  }
 });
 test('provider source capacity preserves full150KB for Gemma and refuses it before paid Cerebras work',async()=>{

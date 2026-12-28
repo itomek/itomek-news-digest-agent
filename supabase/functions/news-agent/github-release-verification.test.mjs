@@ -50,5 +50,5 @@ test('rolling-build rule only applies to the llama.cpp CI prerelease channel',()
  assert.equal(releaseEditorialDeferral(source,item,batch),'rolling_ci_build');
  assert.equal(releaseEditorialDeferral({...source,url:repo+'v1.2.3'},item,batch),undefined);
  assert.equal(releaseEditorialDeferral({...source,url:source.url.replace('/ggml-org/llama.cpp/','/other/project/')},item,batch),undefined);
- assert.equal(releaseEditorialDeferral({...source,body:JSON.stringify({prerelease:false,author:{login:'github-actions[bot]'}})},item,batch),undefined);
+ assert.equal(releaseEditorialDeferral({...source,body:undefined},item,batch),'rolling_ci_build');
 });

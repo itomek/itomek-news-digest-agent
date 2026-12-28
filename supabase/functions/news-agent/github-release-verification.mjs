@@ -3,7 +3,8 @@ import {isApprovedPrimarySourceUrl} from './primary-source-policy.mjs';
 const fail=()=>{throw Error('GitHub release evidence rejected');};
 export const GITHUB_RELEASE_CAPTURE_KIND='github-release-v1';
 const releaseStage=/^https:\/\/github\.com\/([^/]+\/[^/]+)\/releases\/tag\/(v?\d+\.\d+\.\d+)(-rc\.?\d+)?$/;
-const llamaCommitBuild=/^https:\/\/github\.com\/ggml-org\/llama\.cpp\/releases\/tag\/b\d+$/;
+// Upstream assigns master CI artifacts b<commit count> tags in this repository.
+export const isRollingCiBuildUrl=url=>/^https:\/\/github\.com\/ggml-org\/llama\.cpp\/releases\/tag\/b\d+$/.test(url);
 
 function capturedChange(text,tag){
  if(typeof text!=='string')return;
@@ -19,12 +20,7 @@ function capturedChange(text,tag){
 // Use only validated release captures and decisions from this discovery run.
 export function releaseEditorialDeferral(source,evidence,currentBatch){
  if(!currentBatch||source.captureKind!==GITHUB_RELEASE_CAPTURE_KIND)return;
- if(llamaCommitBuild.test(source.url)){
-  const release=JSON.parse(source.body);
-  // llama.cpp's release-publish workflow posts master CI artifacts as
-  // prereleases titled by commit count. Explicit project releases use vX.Y.Z.
-  if(release.prerelease&&release.author?.login==='github-actions[bot]')return 'rolling_ci_build';
- }
+ if(isRollingCiBuildUrl(source.url))return 'rolling_ci_build';
  if(evidence.url!==source.url)return;
  const release=releaseStage.exec(source.url);
  if(!release)return;

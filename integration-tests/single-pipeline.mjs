@@ -44,7 +44,11 @@ try{
  await expire('agent');await q("update shadow_agent.pipeline_dispatch_slots set completed_at=null where stage='collect'");
  const wake=await v('select public.warpcore_collection_finished() v');assert.ok(wake);assert.equal(await pending(),false);assert.ok(await v("select completed_at is not null v from shadow_agent.pipeline_dispatch_slots where stage='collect'"));
  assert.equal(await v('select public.warpcore_collection_finished() v'),null,'Completion does not overlap an unacknowledged worker');
- await q('insert into net._http_response values($1,200,false)',[wake]);assert.ok(await v('select public.warpcore_collection_finished() v'),'Completed idle worker may be woken again in same minute after collection');
+ await q('insert into net._http_response values($1,200,false)',[wake]);
+ // The scheduler requires a strictly newer completion. PGlite can return
+ // the same millisecond for two consecutive calls.
+ await new Promise(resolve=>setTimeout(resolve,5));
+ assert.ok(await v('select public.warpcore_collection_finished() v'),'Completed idle worker may be woken again in same minute after collection');
  // Protected origin and exact unique secret guards, no alternate target or secret output.
  await expire('publish');await q("update shadow_agent.scheduler_settings set approved_project_origin='https://other.supabase.co'");assert.equal(await enqueue('publish'),null);await q('update shadow_agent.scheduler_settings set approved_project_origin=$1',[origin]);await q('insert into vault.decrypted_secrets values($1,$2)',['warpcore_publish_cron_token',publish]);assert.equal(await enqueue('publish'),null);await q("delete from vault.decrypted_secrets where ctid=(select ctid from vault.decrypted_secrets where name='warpcore_publish_cron_token' limit1)".replace('limit1','limit 1'));assert.ok(await enqueue('publish'));assert.equal(await count(),12);
  // HTTP enqueue is transactional: rolling back a queue insert cannot dispatch it.

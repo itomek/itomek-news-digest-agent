@@ -64,3 +64,20 @@ test('ordinary numbered headlines keep their exact publisher text',()=>{
   assert.equal(renderer.sourceLinkDraft({...source,text}).text,text+'\n\n'+source.url);
  }
 });
+
+test('link-only draft decodes retained publisher entities before computing transport offsets',()=>{
+ const examples=[
+  ["Microsoft&#039;s OneDrive and SharePoint Team Now Codes With AI Agents","Microsoft's OneDrive and SharePoint Team Now Codes With AI Agents"],
+  ["PlayStation&#039;s New Privacy Policy Lets Sony Train AI on Player Data","PlayStation's New Privacy Policy Lets Sony Train AI on Player Data"],
+  ["(PR) HyperAccel to Showcase Samsung 4 nm LPU &#039;Bertha 500&#039; at CES 2027","(PR) HyperAccel to Showcase Samsung 4 nm LPU 'Bertha 500' at CES 2027"],
+  ["Researchers&#x2019; results sound promising &amp; include a new &#x1F9EA; benchmark","Researchers’ results sound promising & include a new 🧪 benchmark"],
+ ];
+ for(const [text,headline] of examples){
+  const draft=renderer.sourceLinkDraft({...source,text});
+  assert.equal(draft.text,headline+'\n\n'+source.url);
+  assert.equal(draft.link.byteStart,Buffer.byteLength(headline+'\n\n'));
+ }
+ for(const text of ['Headline &#x3C;script&#x3E;', 'Headline &#10; another line', 'Headline https&#58;//other.example/','&nbsp;&#118;2.1.353']){
+  assert.throws(()=>renderer.sourceLinkDraft({...source,text}));
+ }
+});

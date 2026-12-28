@@ -192,6 +192,32 @@ test('reviewed GitHub release uses full fixed API capture and trusted date befor
  assert.equal((await run(f)).status,'submitted');assert.equal(f.material.sources[0].captureKind,'github-release-v1');assert.equal(f.material.sources[0].url,releaseUrl);assert.equal(f.material.sources[0].body,JSON.stringify(data));assert.equal(f.material.judgment.publicationDate,data.published_at.slice(0,10));
  const rejected=fixture();rejected.config.allowedSourceHosts=['github.com'];const rpc=rejected.rpc;rejected.rpc=async(name,args)=>name==='warpcore_curator_snapshot'?{story_key:story,evidence_hash:evidenceHash,evidence:[item]}:rpc(name,args);rejected.evidenceFetcher=async()=>Response.json({...data,draft:true});assert.equal((await run(rejected)).reason,'evidence_or_history_unavailable');assert.equal(rejected.events.some(e=>e.name==='warpcore_verification_reserve'||e.name==='model_post'),false);
 });
+test('current-batch release deferrals use no paid verification and create no receipt',async()=>{
+ const repo='https://github.com/ollama/ollama/releases/tag/';
+ const headline='Add support for an existing model variant';
+ const excerpt='The runner can now load one more model variant.';
+ const prior={storyKey:'d'.repeat(64),url:repo+'v1.2.3-rc0',text:`v1.2.3-rc0: ${headline}\n${excerpt}`};
+ for(const {url:releaseUrl,tag,bodyText,prerelease,entries,reason} of [
+  {url:'https://github.com/ggml-org/llama.cpp/releases/tag/b12345',tag:'b12345',bodyText:'A single commit updates a shader.',prerelease:true,entries:[],reason:'rolling_ci_build'},
+  {url:repo+'v1.2.3',tag:'v1.2.3',bodyText:`v1.2.3: ${headline}\n${excerpt}`,prerelease:false,entries:[prior],reason:'same_batch_release_repeat'},
+ ]){
+  const f=fixture(),rpc=f.rpc;
+  f.currentBatchOnly=true;
+  f.config.allowedSourceHosts=['github.com'];
+  f.rpc=async(name,args)=>{
+   if(name==='warpcore_curator_snapshot')return {story_key:story,evidence_hash:evidenceHash,evidence:[{...evidence,url:releaseUrl,text:bodyText,sourceLinks:[releaseUrl]}]};
+   if(name==='warpcore_verification_batch')return {snapshotHash:historyHash,complete:true,entries};
+   return rpc(name,args);
+  };
+  f.evidenceFetcher=async()=>Response.json({html_url:releaseUrl,tag_name:tag,draft:false,prerelease,published_at:f.now(),author:{login:'github-actions[bot]'},body:excerpt});
+  const result=await run(f);
+  assert.equal(result.status,'deferred');
+  assert.equal(result.reason,'model_deferred');
+  assert.equal(result.publishingEnabled,false);
+  assert.deepEqual(f.events.map(event=>event.name),['warpcore_verification_claim','warpcore_verification_finish']);
+  assert.equal(f.events.at(-1).args.p_reason,reason);
+ }
+});
 test('provider source capacity preserves full150KB for Gemma and refuses it before paid Cerebras work',async()=>{
  for(const model of ['google/gemma-4-26b-a4b-it','openai/gpt-oss-120b']){
   const f=fixture(),approved=approvedRuntimeModel(model),base=f.evidenceFetcher;

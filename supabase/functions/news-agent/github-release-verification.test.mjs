@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {githubReleaseIdentity,fetchGithubReleaseEvidence,validateGithubReleaseCapture} from './github-release-verification.mjs';
+import {githubReleaseIdentity,fetchGithubReleaseEvidence,releaseEditorialDeferral,validateGithubReleaseCapture} from './github-release-verification.mjs';
 const url='https://github.com/lemonade-sdk/lemonade/releases/tag/v2026.47.1',now=new Date().toISOString(),evidence={id:'release:1',url,sourceType:'rss',visibility:'public',sourceLinks:[url]},data={html_url:url,tag_name:'v2026.47.1',draft:false,prerelease:true,published_at:now,body:'Actual full release notes.'};
 test('only reviewed exact release URLs map to fixed anonymous API GET',async()=>{
  for(const bad of [url+'?x=1',url+'/',url.replace('lemonade-sdk','attacker'),url.replace('/tag/v2026.47.1',''),url.replace('v2026.47.1','%2e%2e'),url.replace('github.com','api.github.com')])assert.throws(()=>githubReleaseIdentity(bad));
@@ -22,4 +22,33 @@ test('decoded API JSON rejects PostgreSQL-unsafe strings before paid continuatio
  let nested='safe';for(let i=0;i<42;i++)nested={nested};await assert.rejects(fetchGithubReleaseEvidence({url,evidence,now:()=>now,fetcher:async()=>Response.json({...data,nested})}));
  const extra={description:'Valid 🦀 emoji\nnewline',assets:[{size:42,enabled:true,optional:null,'🦀':'valid'}]};
  const capture=await fetchGithubReleaseEvidence({url,evidence,now:()=>now,fetcher:async()=>Response.json({...data,...extra})});assert.equal(capture.body,JSON.stringify({...data,...extra}));
+});
+test('stage dedup requires the same project, version and complete captured change',()=>{
+ const repo='https://github.com/ollama/ollama/releases/tag/';
+ const source={url:repo+'v1.2.3',captureKind:'github-release-v1'};
+ const headline='Support another variant',excerpt='The runner now loads another variant.';
+ const item={url:source.url,text:`v1.2.3: ${headline}\n${excerpt}`};
+ const earlier={url:repo+'v1.2.3-rc0',text:`v1.2.3-rc0: ${headline}\n${excerpt}`};
+ assert.equal(releaseEditorialDeferral(source,item,{entries:[earlier]}),'same_batch_release_repeat');
+ for(const candidate of [
+  {...earlier,url:earlier.url.replace('/ollama/ollama/','/other/project/')},
+  {...earlier,url:repo+'v1.2.4-rc0'},
+  {...earlier,text:earlier.text+' It also runs on new hardware.'},
+  {...earlier,text:earlier.text.split('\n')[0]},
+  {...earlier,text:earlier.text.replace(headline,'A different development')},
+ ])assert.equal(releaseEditorialDeferral(source,item,{entries:[candidate]}),undefined);
+ const long='X'.repeat(820);
+ assert.equal(releaseEditorialDeferral(source,{...item,text:item.text+' '+long},{entries:[{...earlier,text:earlier.text+' '+long}]}),undefined);
+ assert.equal(releaseEditorialDeferral(source,item,{entries:[]}),undefined);
+ assert.equal(releaseEditorialDeferral(source,item),undefined);
+});
+test('rolling-build rule only applies to the llama.cpp CI prerelease channel',()=>{
+ const repo='https://github.com/ggml-org/llama.cpp/releases/tag/';
+ const source={url:repo+'b12345',captureKind:'github-release-v1',body:JSON.stringify({prerelease:true,author:{login:'github-actions[bot]'}})};
+ const batch={entries:[]};
+ const item={url:source.url,text:'A compiler change.'};
+ assert.equal(releaseEditorialDeferral(source,item,batch),'rolling_ci_build');
+ assert.equal(releaseEditorialDeferral({...source,url:repo+'v1.2.3'},item,batch),undefined);
+ assert.equal(releaseEditorialDeferral({...source,url:source.url.replace('/ggml-org/llama.cpp/','/other/project/')},item,batch),undefined);
+ assert.equal(releaseEditorialDeferral({...source,body:JSON.stringify({prerelease:false,author:{login:'github-actions[bot]'}})},item,batch),undefined);
 });

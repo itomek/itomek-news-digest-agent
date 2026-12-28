@@ -209,4 +209,12 @@ test('a substantial verified release can publish a descriptive summary, but a ve
   const versionOnly={...wire,editorial:{...wire.editorial,summary}};
   await assert.rejects(validateVerificationResult(versionOnly,input),error=>error.code==='verification_post_unpublishable');
  }
+ delete input.history;
+ input.evidence[0].text='v3.1.4\n'+notes;
+ input.currentBatch={snapshotHash:sha,complete:true,entries:[]};
+ assert.equal((await validateVerificationResult(wire,input)).action,'approve');
+ input.currentBatch.entries.push({storyKey:'d'.repeat(64),text:'v3.1.4-rc0\n'+notes,url:url+'-rc0'});
+ assert.deepEqual(await validateVerificationResult(wire,input),{action:'defer',reason:'same_batch_release_repeat'});
+ input.evidence[0].text+=' The release also adds USB accelerator support.';
+ assert.equal((await validateVerificationResult(wire,input)).action,'approve');
 });

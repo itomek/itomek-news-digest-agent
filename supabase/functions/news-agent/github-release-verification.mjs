@@ -2,6 +2,42 @@ import {fetchCapturedEvidence} from './source-verification.mjs';
 import {isApprovedPrimarySourceUrl} from './primary-source-policy.mjs';
 const fail=()=>{throw Error('GitHub release evidence rejected');};
 export const GITHUB_RELEASE_CAPTURE_KIND='github-release-v1';
+const releaseStage=/^https:\/\/github\.com\/([^/]+\/[^/]+)\/releases\/tag\/(v?\d+\.\d+\.\d+)(-rc\.?\d+)?$/;
+const llamaCommitBuild=/^https:\/\/github\.com\/ggml-org\/llama\.cpp\/releases\/tag\/b\d+$/;
+
+function capturedChange(text,tag){
+ if(typeof text!=='string')return;
+ const newline=text.indexOf('\n');
+ if(newline<0)return;
+ const body=text.slice(newline+1).trim().replace(/\s+/g,' ');
+ if(!body)return;
+ const headline=text.slice(0,newline).trim();
+ const title=headline===tag?'':headline.startsWith(tag+': ')?headline.slice(tag.length+2):headline;
+ return title+'\n'+body;
+}
+
+// Use only validated release captures and decisions from this discovery run.
+export function releaseEditorialDeferral(source,evidence,currentBatch){
+ if(!currentBatch||source.captureKind!==GITHUB_RELEASE_CAPTURE_KIND)return;
+ if(llamaCommitBuild.test(source.url)){
+  const release=JSON.parse(source.body);
+  // llama.cpp's release-publish workflow posts master CI artifacts as
+  // prereleases titled by commit count. Explicit project releases use vX.Y.Z.
+  if(release.prerelease&&release.author?.login==='github-actions[bot]')return 'rolling_ci_build';
+ }
+ if(evidence.url!==source.url)return;
+ const release=releaseStage.exec(source.url);
+ if(!release)return;
+ const change=capturedChange(evidence.text,release[2]+(release[3]??''));
+ if(!change)return;
+ for(const entry of currentBatch.entries){
+  const earlier=releaseStage.exec(entry.url);
+  if(!earlier||earlier[1].toLowerCase()!==release[1].toLowerCase()||earlier[2]!==release[2]||Boolean(earlier[3])===Boolean(release[3]))continue;
+  // Discovery stores up to 800 characters. Matching a possibly truncated
+  // excerpt would risk losing a material change outside the visible prefix.
+  if(Array.from(entry.text).length<800&&capturedChange(entry.text,earlier[2]+(earlier[3]??''))===change)return 'same_batch_release_repeat';
+ }
+}
 // PostgreSQL decodes JSON escapes when casting the raw API capture to jsonb.
 // Check decoded keys and values as well as the unchanged raw body.
 function validateDecodedJson(value,depth=0){

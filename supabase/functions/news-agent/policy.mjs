@@ -2,6 +2,12 @@ import {CURRENT_BATCH_POLICY_VERSION} from './current-batch.mjs';
 /** Versioned editorial guidance, not a keyword classifier or publication permission. */
 export const POLICY_VERSION = "2026-11-21.1";
 
+const RELEASE_ELIGIBILITY = [
+  "SOFTWARE RELEASE ELIGIBILITY. Apply the same standard to a headline, a verified original and a native repost, across familiar and unfamiliar projects. Identify a substantial new user workflow, support that makes a significant new model family or hardware class usable, or a material measured improvement to an end-to-end workload. A qualifying development may have a version number in its title.",
+  "Skip routine numbered builds, version-only labels, package updates, narrowly scoped fixes and internal maintenance. A shader microbenchmark, optional precision setting or buffer-allocation fix is insufficient without evidence of an outcome that matters to users of the whole application. Incremental support for another model variant is routine unless it materially changes what users can do.",
+  "The rendered post must state the concrete development and its outcome. If the captured headline cannot convey it, skip or use full verification when available. Within the current discovery run, count a release candidate and stable announcement of the same development once. A changed stage, tag or URL does not establish a new development."
+].join("\n");
+
 function deepFreeze(value) {
   Object.values(value).forEach((child) => {
     if (child && typeof child === "object") deepFreeze(child);
@@ -63,6 +69,7 @@ export function buildEditorialInstructions({currentBatchOnly=false}={}) {
   return [
     `Warp Core editorial policy ${currentBatchOnly?CURRENT_BATCH_POLICY_VERSION:POLICY_VERSION}`,
     EDITORIAL_POLICY.purpose,
+    ...(currentBatchOnly ? [RELEASE_ELIGIBILITY] : []),
     ...Object.entries(EDITORIAL_POLICY)
       .filter(([, value]) => Array.isArray(value))
       .map(([section, rules]) => `${section}:\n${rules.map((rule) => `- ${currentBatchOnly&&rule.startsWith("Read all published")?"Compare events within the current discovery run using the candidates and earlier selections supplied in this request. Earlier selections are leads. Choose one representative when several candidates describe the same event and allow a materially new development. Durable exact-repeat checks across syncs are handled outside the model.":rule}`).join("\n")}`)

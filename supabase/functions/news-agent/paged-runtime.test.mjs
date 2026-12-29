@@ -152,7 +152,7 @@ test('active headline selection commits clear teasers and roundups as skips befo
   payload.choices[0].message.content=JSON.stringify({decisions:Object.fromEntries(approvals)});
   return Response.json({...payload,model,provider:'PrimeIntellect'});
  };
- const execute=()=>runPagedShadowInvocation({...f,runId,config:{...config,model,allowedModels:[model]},query,fetchPage,fetcher},{
+ const execute=()=>runPagedShadowInvocation({...f,runId,config:{...config,model,allowedModels:[model],maxCostCredits:0.036045},query,fetchPage,fetcher},{
   pageSteps:2,sourceLinkSelection:true,currentBatchOnly:true
  });
  await execute();

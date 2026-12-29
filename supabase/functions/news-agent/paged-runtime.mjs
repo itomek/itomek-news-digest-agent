@@ -3,7 +3,7 @@ import {tryArticleExcerpt} from './article-excerpt.mjs';
 import {requestProfileForModel,expectedProviderForModel} from './model-profiles.mjs';
 import {approvedRuntimeModel} from './approved-runtime-models.mjs';
 import {prepareTransport} from '../_shared/transport.mjs';
-import {POLICY_VERSION} from './policy.mjs';
+import {applyHeadlineRelayEligibility,POLICY_VERSION} from './policy.mjs';
 import {buildReviewRequest} from './evaluation.mjs';
 import {reviewWithOpenRouter,serializeReviewBody,OpenRouterAttemptError,sanitizedHttpDiagnostics} from './openrouter.mjs';
 const flags={publishingEnabled:false,modelQualityProven:false};
@@ -151,8 +151,12 @@ export async function runPagedShadowInvocation({runId,config={},query,fetcher,fe
       throw Error('Model attempt unsuccessful');
      }
      if(await call('paged_settle',[attempt,lease,'settled',result.usage.costCredits,{model:result.model,generationId:result.generationId,...(result.provider===undefined?{}:{provider:result.provider}),usage:result.usage}])!==true)throw Error('Settlement unconfirmed');
-     // Store in frozen candidate order even if the provider reorders decisions.
-     const decisions=batch.map(c=>result.decisions.find(d=>d.id===c.id));
+     // Store actual editorial decisions in frozen candidate order, after
+     // applying the same headline veto to both relays and downstream review.
+     const decisions=batch.map(c=>{
+      const decision=result.decisions.find(d=>d.id===c.id);
+      return currentBatchOnly&&sourceLinkSelection?applyHeadlineRelayEligibility(c,decision):decision;
+     });
      const relays=[];
      const selected=sourceLinkSelection&&history?batch.filter(c=>decisions.find(d=>d.id===c.id)?.action==='verify'&&['rss','official_html'].includes(c.sourceType)):[];
      // Fetches are parallel, bounded, and never run on a tight lease. The

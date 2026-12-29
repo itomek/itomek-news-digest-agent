@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {CURRENT_BATCH_POLICY_VERSION} from './current-batch.mjs';
 import {newPagedShadowRun,runPagedShadowInvocation} from './paged-runtime.mjs';
 const runId='00000000-0000-4000-8000-000000000001';
 const config={enabled:true,model:'test/model',allowedModels:['test/model'],maxOutputTokens:100,maxCostCredits:0.1,apiKey:'test-only',timeoutMs:100};
@@ -120,6 +121,49 @@ test('provider decision order is normalized to frozen candidate order',async()=>
  const f=fixture();await runPagedShadowInvocation({runId,config,...f},{pageSteps:2});
  const fetcher=async(...args)=>{const response=await f.fetcher(...args),data=await response.json();const parsed=JSON.parse(data.choices[0].message.content);parsed.decisions.reverse();data.choices[0].message.content=JSON.stringify(parsed);return Response.json(data);};
  await runPagedShadowInvocation({runId,config,...f,fetcher});assert.deepEqual(f.decisions.map(d=>d.id),[1,2,3].map(i=>candidate(i).id));
+});
+test('active headline selection commits clear teasers and roundups as skips before relay or further verification',async()=>{
+ const publishedHeadline='ASRock Brings a SteamOS Mini PC With Radeon RX 9060 XT to CES 2027';
+ const titles=[
+  '(PR) GEEKOM to Showcase a New Era of Local AI at CES 2027\nThe excerpt describes a named local AI cluster.',
+  'The latest AI news we announced in December 2026',
+  '60 of our biggest announcements in 2026',
+  publishedHeadline,
+  '(PR) Example to showcase a new era of audio with a 6-channel soundbar at Demo 2030',
+ ];
+ const f=fixture({count:titles.length});
+ const model='google/gemma-4-26b-a4b-it';
+ f.state.policyVersion=CURRENT_BATCH_POLICY_VERSION;
+ const fetchPage=async({cursor})=>cursor?[]:titles.map((discoveryText,i)=>({
+  ...candidate(i+1),sourceUrl:'https://example.com/story-'+i,sourceType:i===1?'official_html':'rss',discoveryText
+ }));
+ const relays=[];
+ const query=async(sql,args)=>{
+  if(sql.includes('.paged_link_history('))return {rows:[{value:{
+   coverageMode:'current-batch-v1',complete:true,snapshotComplete:true,snapshotHash:'a'.repeat(64),
+   entries:[],slots:5,preparedAt:'2026-12-29T16:00:00Z'
+  }}]};
+  if(sql.includes('.paged_link_commit('))relays.push(...args[5]);
+  return f.query(sql.replace('.paged_link_','.paged_'),args);
+ };
+ const fetcher=async(...args)=>{
+  const response=await f.fetcher(...args),payload=await response.json();
+  const approvals=JSON.parse(payload.choices[0].message.content).decisions.map(({id,reason})=>[id,{rating:'verify_i3_r2',reason}]);
+  payload.choices[0].message.content=JSON.stringify({decisions:Object.fromEntries(approvals)});
+  return Response.json({...payload,model,provider:'PrimeIntellect'});
+ };
+ const execute=()=>runPagedShadowInvocation({...f,runId,config:{...config,model,allowedModels:[model]},query,fetchPage,fetcher},{
+  pageSteps:2,sourceLinkSelection:true,currentBatchOnly:true
+ });
+ await execute();
+ assert.equal((await execute()).status,'advanced');
+ assert.deepEqual(f.decisions.map(d=>d.action),['skip','skip','skip','verify','verify']);
+ assert.deepEqual(f.decisions.map(d=>[d.importance,d.relevance]),[[0,0],[0,0],[0,0],[3,2],[3,2]]);
+ assert.match(f.decisions[0].reason,/Promotional teaser/);
+ assert.match(f.decisions[1].reason,/Roundup headline/);
+ assert.deepEqual(relays.map(r=>r.storyKey),[candidate(4).id,candidate(5).id]);
+ assert.ok(relays[0].record.text.startsWith(publishedHeadline));
+ assert.equal(f.audits[0].usage.costCredits,0.01);
 });
 test('late completion settles cost before expired checkpoint fails',async()=>{
  const f=fixture();await runPagedShadowInvocation({runId,config,...f},{pageSteps:2});

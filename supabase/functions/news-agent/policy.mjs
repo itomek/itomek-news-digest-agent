@@ -8,6 +8,32 @@ const RELEASE_ELIGIBILITY = [
   "The rendered post must state the concrete development and its outcome. If the captured headline cannot convey it, skip or use full verification when available. Within the current discovery run, count a release candidate and stable announcement of the same development once. A changed stage, tag or URL does not establish a new development."
 ].join("\n");
 
+const STORY_ELIGIBILITY = [
+  "STANDALONE NEWS ELIGIBILITY. Select a specific development that stands on its own. A scheduled milestone can qualify if it names a concrete event and its scope or date. A teaser promising a showcase, reveal or a new era without a concrete announcement is marketing and must be skipped.",
+  "Skip publisher digests, monthly or annual roundups, lists of announcements and retrospective collections spanning multiple stories. Publishing the collection is not a new development, and an interesting detail buried in the collection does not make the roundup itself eligible. Select an individual development when it is available as a distinct story.",
+  "Apply these exclusions before scoring importance or relevance. Concrete product announcements, reports of a specific game or mission, and an astronomy image focused on a specific subject can qualify on their own."
+].join("\n");
+
+const monthlyDigest = /^(?:the )?latest\b[^:!?]{0,55}\b(?:news|updates|announcements)(?: we announced)? (?:in|from) (?:[a-z]+ )?\d{4}[.!]?$/i;
+const annualRoundup = /^\d+ of (?:our|the) (?:biggest|top|most important) (?:announcements|launches|updates|stories) (?:in|of|from) \d{4}[.!]?$/i;
+const eventTeaser = /\b(?:to|will) (?:showcase|reveal|preview|unveil) (?:a |the |its |our )?(?:new era of|vision for|future of) ([^:!?]+?)(?: at [a-z][a-z .-]*(?: \d{4})?)?[.!]?$/i;
+
+// Fail closed on clear digest and promotional headline forms. The model
+// still decides relevance and originality for other headlines.
+export function applyHeadlineRelayEligibility(candidate,decision){
+  if(decision.action!=='verify'||!['rss','official_html'].includes(candidate.sourceType))return decision;
+  const headline=candidate.discoveryText.split('\n',1)[0].trim().replace(/\s+/g,' ');
+  let reason;
+  if(monthlyDigest.test(headline)||annualRoundup.test(headline))reason='Roundup headline has no standalone development.';
+  else {
+    const teaser=eventTeaser.exec(headline);
+    if(teaser&&!/[\d"'“”()]|\b(?:with|featuring|powered by|including|using|based on)\b/i.test(teaser[1]))reason='Promotional teaser headline has no concrete announcement.';
+  }
+  if(!reason)return decision;
+  const scores=Object.hasOwn(decision,'importance')?{importance:0,relevance:0}:{};
+  return {...decision,action:'skip',reason,...scores};
+}
+
 function deepFreeze(value) {
   Object.values(value).forEach((child) => {
     if (child && typeof child === "object") deepFreeze(child);
@@ -69,7 +95,7 @@ export function buildEditorialInstructions({currentBatchOnly=false}={}) {
   return [
     `Warp Core editorial policy ${currentBatchOnly?CURRENT_BATCH_POLICY_VERSION:POLICY_VERSION}`,
     EDITORIAL_POLICY.purpose,
-    ...(currentBatchOnly ? [RELEASE_ELIGIBILITY] : []),
+    ...(currentBatchOnly ? [STORY_ELIGIBILITY, RELEASE_ELIGIBILITY] : []),
     ...Object.entries(EDITORIAL_POLICY)
       .filter(([, value]) => Array.isArray(value))
       .map(([section, rules]) => `${section}:\n${rules.map((rule) => `- ${currentBatchOnly&&rule.startsWith("Read all published")?"Compare events within the current discovery run using the candidates and earlier selections supplied in this request. Earlier selections are leads. Choose one representative when several candidates describe the same event and allow a materially new development. Durable exact-repeat checks across syncs are handled outside the model.":rule}`).join("\n")}`)

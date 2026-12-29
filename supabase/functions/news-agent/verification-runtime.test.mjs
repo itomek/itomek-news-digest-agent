@@ -197,9 +197,13 @@ test('current-batch release deferrals use no paid verification and create no rec
  const headline='Add support for an existing model variant';
  const excerpt='The runner can now load one more model variant.';
  const prior={storyKey:'d'.repeat(64),url:repo+'v1.2.3-rc0',text:`v1.2.3-rc0: ${headline}\n${excerpt}`};
- for(const {url:releaseUrl,tag,bodyText,prerelease,entries,reason} of [
+ for(const {url:releaseUrl,tag,bodyText,releaseNotes=excerpt,prerelease,entries,reason} of [
   {url:'https://github.com/ggml-org/llama.cpp/releases/tag/b13760',tag:'b13760',bodyText:'b13760: CUDA: pipeline quantized MoE MMQ (#34310)',prerelease:true,entries:[],reason:'rolling_ci_build'},
   {url:repo+'v1.2.3',tag:'v1.2.3',bodyText:`v1.2.3: ${headline}\n${excerpt}`,prerelease:false,entries:[prior],reason:'same_batch_release_repeat'},
+  {url:repo+'v0.40.25',tag:'v0.40.25',bodyText:'v0.40.25: Add muse-glimmer-1.5',
+   releaseNotes:"## What's Changed\r\n* Add muse-glimmer-1.5 by @pdevine in https://github.com/ollama/ollama/pull/20680\r\n"+
+    '**Full Changelog**: https://github.com/ollama/ollama/compare/v0.40.24...v0.40.25-rc0',
+   prerelease:false,entries:[],reason:'release_candidate_only_evidence'},
  ]){
   const f=fixture(),rpc=f.rpc;
   f.currentBatchOnly=true;
@@ -213,7 +217,7 @@ test('current-batch release deferrals use no paid verification and create no rec
   f.evidenceFetcher=async request=>{
    reads.push(request);
    if(tag==='b13760')return new Response(null,{status:404});
-   return Response.json({html_url:releaseUrl,tag_name:tag,draft:false,prerelease,published_at:f.now(),body:excerpt});
+   return Response.json({html_url:releaseUrl,tag_name:tag,name:tag,draft:false,prerelease,published_at:f.now(),body:releaseNotes});
   };
   const result=await run(f);
   assert.equal(result.status,'deferred');

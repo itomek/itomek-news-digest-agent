@@ -52,3 +52,29 @@ test('rolling-build rule only applies to the llama.cpp CI prerelease channel',()
  assert.equal(releaseEditorialDeferral({...source,url:source.url.replace('/ggml-org/llama.cpp/','/other/project/')},item,batch),undefined);
  assert.equal(releaseEditorialDeferral({...source,body:undefined},item,batch),'rolling_ci_build');
 });
+test('generated stable inventory ending at its release candidate needs stable evidence',()=>{
+ const project='https://github.com/ollama/ollama';
+ const stable=project+'/releases/tag/v0.40.25';
+ const body=[
+  "## What's Changed",
+  '* mlxrunner: add NemoChonk (Mistral 5) with quantized trunk import by @jaingaurav in '+project+'/pull/20649',
+  '* Add muse-glimmer-1.5 by @pdevine in '+project+'/pull/20680',
+  '',
+  '**Full Changelog**: '+project+'/compare/v0.40.24...v0.40.25-rc0'
+ ].join('\r\n');
+ const capture={url:stable,captureKind:'github-release-v1'};
+ const item={...evidence,url:stable,text:'v0.40.25: Add muse-glimmer-1.5'};
+ const batch={entries:[]};
+ const release=(notes,fields={})=>({...capture,body:JSON.stringify({name:'v0.40.25',prerelease:false,body:notes,...fields})});
+ assert.equal(releaseEditorialDeferral(release(body),item,batch),'release_candidate_only_evidence');
+ assert.equal(releaseEditorialDeferral(release(body),{...item,url:null,sourceLinks:[stable]},batch),'release_candidate_only_evidence');
+ for(const control of [
+  release(body.replace('...v0.40.25-rc0','...v0.40.25')),
+  release(body.replace('...v0.40.25-rc0','...v0.40.26-rc0')),
+  release(body.replace(project+'/compare/','https://github.com/another/project/compare/')),
+  release('## New Model\nGemma 3 is available in 1B, 4B, 12B, and 27B sizes.\n'+body),
+  release(body.replace('* Add muse-glimmer-1.5 by @pdevine in '+project+'/pull/20680','* Supports image input with Gemma 3.')),
+  release(body,{name:'Adds offline image input'}),
+  release(body,{prerelease:true}),
+ ])assert.equal(releaseEditorialDeferral(control,item,batch),undefined);
+});

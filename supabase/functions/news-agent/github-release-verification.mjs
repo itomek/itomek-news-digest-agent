@@ -17,22 +17,52 @@ function capturedChange(text,tag){
  return title+'\n'+body;
 }
 
-// Use only validated release captures and decisions from this discovery run.
-export function releaseEditorialDeferral(source,evidence,currentBatch){
- if(!currentBatch||source.captureKind!==GITHUB_RELEASE_CAPTURE_KIND)return;
- if(isRollingCiBuildUrl(source.url))return 'rolling_ci_build';
- if(evidence.url!==source.url)return;
- const release=releaseStage.exec(source.url);
- if(!release)return;
+// A generated PR inventory is incomplete stable-release evidence when the
+// publisher's own comparison ends at the candidate. Authored release notes
+// or a comparison covering the stable tag still go through regular review.
+function generatedInventoryStopsAtCandidate(source,release){
+ if(release[3]||typeof source.body!=='string')return false;
+ const {name,body,prerelease}=JSON.parse(source.body);
+ if(prerelease!==false||name!==release[2]||typeof body!=='string')return false;
+ const root='https://github.com/'+release[1];
+ const lines=body.split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
+ const prefix='**Full Changelog**: '+root+'/compare/';
+ const changelog=lines.pop();
+ if(!changelog?.startsWith(prefix)||lines.shift()!=="## What's Changed")return false;
+ const range=/^[A-Za-z0-9._+~-]+\.\.\.([A-Za-z0-9._+~-]+)$/.exec(changelog.slice(prefix.length));
+ const target=range&&releaseStage.exec(root+'/releases/tag/'+range[1]);
+ if(!target||target[2]!==release[2]||!target[3])return false;
+ const prefixPull=root+'/pull/';
+ return lines.length>0&&lines.every(line=>{
+  if(line==='## New Contributors')return true;
+  const bullet=/^\* .+ by @[A-Za-z0-9-]+(?:\[bot\])? in (https:\/\/\S+)$/.exec(line)||
+   /^\* @[A-Za-z0-9-]+(?:\[bot\])? made their first contribution in (https:\/\/\S+)$/.exec(line);
+  return bullet?.[1].startsWith(prefixPull)&&/^[1-9]\d*$/.test(bullet[1].slice(prefixPull.length));
+ });
+}
+
+function repeatsCandidateStage(source,evidence,currentBatch,release){
+ if(evidence.url!==source.url)return false;
  const change=capturedChange(evidence.text,release[2]+(release[3]??''));
- if(!change)return;
+ if(!change)return false;
  for(const entry of currentBatch.entries){
   const earlier=releaseStage.exec(entry.url);
   if(!earlier||earlier[1].toLowerCase()!==release[1].toLowerCase()||earlier[2]!==release[2]||Boolean(earlier[3])===Boolean(release[3]))continue;
   // Discovery stores up to 800 characters. Matching a possibly truncated
   // excerpt would risk losing a material change outside the visible prefix.
-  if(Array.from(entry.text).length<800&&capturedChange(entry.text,earlier[2]+(earlier[3]??''))===change)return 'same_batch_release_repeat';
+  if(Array.from(entry.text).length<800&&capturedChange(entry.text,earlier[2]+(earlier[3]??''))===change)return true;
  }
+ return false;
+}
+
+// Use only validated release captures and decisions from this discovery run.
+export function releaseEditorialDeferral(source,evidence,currentBatch){
+ if(!currentBatch||source.captureKind!==GITHUB_RELEASE_CAPTURE_KIND)return;
+ if(isRollingCiBuildUrl(source.url))return 'rolling_ci_build';
+ const release=releaseStage.exec(source.url);
+ if(!release)return;
+ if(repeatsCandidateStage(source,evidence,currentBatch,release))return 'same_batch_release_repeat';
+ if(generatedInventoryStopsAtCandidate(source,release))return 'release_candidate_only_evidence';
 }
 // PostgreSQL decodes JSON escapes when casting the raw API capture to jsonb.
 // Check decoded keys and values as well as the unchanged raw body.

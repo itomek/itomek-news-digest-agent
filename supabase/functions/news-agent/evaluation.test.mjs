@@ -73,6 +73,18 @@ test('request builder accepts unlabeled production discovery inputs',()=>{
  const inputs=cases.map(({expectedAction,ownerRationale,provenance,...c})=>c);
  assert.equal(JSON.parse(buildReviewRequest(inputs,{model:'test/model',allowedModels:['test/model'],maxOutputTokens:2000}).messages[1].content).candidates.length,cases.length);
 });
+test('current discovery distinguishes exact headline relay from further verification',()=>{
+ const config={model:'test/model',allowedModels:['test/model'],maxOutputTokens:2000};
+ const currentBatch={snapshotHash:'a'.repeat(64),complete:true,entries:[]};
+ const relay=buildReviewRequest(cases,config,{currentBatch,relayHeadlines:true}).messages[0].content;
+ assert.match(relay,/STANDALONE NEWS ELIGIBILITY/);
+ assert.match(relay,/raw release tags, version-only headlines and native originals, verify routes to further verification/);
+ assert.match(relay,/EXACT HEADLINE RELAY[\s\S]*actual first line[\s\S]*roundup[\s\S]*promotional teaser[\s\S]*scheduled milestone/);
+ const verify=buildReviewRequest(cases,config,{currentBatch}).messages[0].content;
+ assert.match(verify,/STANDALONE NEWS ELIGIBILITY/);
+ assert.doesNotMatch(verify,/EXACT HEADLINE RELAY/);
+ assert.doesNotMatch(buildReviewRequest(cases,config).messages[0].content,/STANDALONE NEWS ELIGIBILITY|EXACT HEADLINE RELAY/);
+});
 test('discovery builder omits unsupported temperature and requests strict closed JSON Schema',()=>{
  const request=buildReviewRequest(cases,{model:'test/model',allowedModels:['test/model'],maxOutputTokens:2000});
  assert.equal(Object.hasOwn(request,'temperature'),false);

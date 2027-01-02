@@ -11,7 +11,7 @@ test('approved announcement/reporting origins support attribution without granti
 });
 
 test('reviewed first-party origins and exact official project releases are supported',()=>{
- assert.equal(PRIMARY_SOURCE_POLICY_VERSION,'2026-11-18.2');
+ assert.equal(PRIMARY_SOURCE_POLICY_VERSION,'2027-01-02.1');
  for(const url of [
   'https://rocm.blogs.amd.com/software-tools-optimization/example/index.html','https://ir.amd.com/news-events/press-releases/detail/1305/example',
   'https://openai.com/index/example/','https://www.anthropic.com/news/example','https://blog.google/products-and-platforms/products/search/example/',
@@ -89,4 +89,10 @@ test('unsupported publishers and URL lookalikes never receive an attribution lab
 test('configured reporting, GAIA releases and the exact Lemonade PR API can support attributed news',()=>{
  for(const url of ['https://www.theverge.com/science/voyager','https://www.technologyreview.com/2026/11/18/model','https://www.techpowerup.com/123/new-gpu','https://github.com/amd/gaia/releases/tag/v1','https://api.github.com/repos/lemonade-sdk/lemonade/pulls/4000'])assert.equal(isApprovedPrimarySourceUrl(url),true,url);
  for(const url of ['https://api.github.com/repos/unknown/project/pulls/4000','https://api.github.com/repos/lemonade-sdk/lemonade/issues/4000','https://api.github.com/repos/lemonade-sdk/lemonade/pulls/4000/files'])assert.equal(isApprovedPrimarySourceUrl(url),false,url);
+});
+test('new platform sources stay within approved publishing paths',()=>{
+ for(const [host,path] of [['developer.apple.com','news/releases/ios'],['azure.microsoft.com','en-us/blog/update'],['aws.amazon.com','about-aws/whats-new/update'],['cloud.google.com','blog/product'],['blogs.microsoft.com','blog/update'],['www.aboutamazon.com','news/devices']]){
+  assert.ok(primarySourceAttributionLabel('https://'+host+'/'+path));
+  assert.equal(isApprovedPrimarySourceUrl('https://'+host+'/community/foo'),false);
+ }
 });

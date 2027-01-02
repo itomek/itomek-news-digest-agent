@@ -1,10 +1,28 @@
 # Warp Core source directory
 
+## January 2, 2027 rollout
+
+The repository lists 67 sources. Production news-collect v26 retains the 46 from v25 and adds the 12 below. The nine November 18 additions remain outside this deployment. Keep the repository entrypoint locked. The live bundle imports the reviewed JSON selection. Health uses the matching 58 configuration hashes. Agent v49 includes the public iOS release exception and scoped publisher paths.
+
+- apple_releases https://developer.apple.com/news/releases/rss/ Apple Developer Releases
+- google_products https://blog.google/rss/ Google Products
+- firestore_releases https://docs.cloud.google.com/static/feeds/fs-release-notes.xml Firestore Release Notes
+- microsoft_blog https://blogs.microsoft.com/feed/ Microsoft Blog
+- azure_blog https://azure.microsoft.com/en-us/blog/feed/ Microsoft Azure
+- aws_news https://aws.amazon.com/about-aws/whats-new/recent/feed/ AWS What's New
+- willison_blog https://simonwillison.net/atom/everything/ Simon Willison
+- interconnects https://www.interconnects.ai/feed Interconnects
+- google_cloud https://cloudblog.withgoogle.com/rss/ Google Cloud Blog
+- amazon_news https://www.aboutamazon.com/rss/feed.rss Amazon News
+- bluesky_epoch and bluesky_lambert use pinned author DIDs for Epoch AI and Nathan Lambert.
+
+The Apple developer feed selects stable iOS releases. Apple Newsroom continues to cover products. Public feed checks and bundle readback do not establish scheduled delivery. Check #136 for follow-up. To roll back this wave restore v25 and v48 bundles and remove only the twelve corresponding health roster entries, retaining checkpoint history.
+
 The [November 21 inventory and freshness audit](evidence/2026-11-21-source-inventory.md) lists all 55 tracked identities, separates historical deployment evidence from unknown current deployment state, and records the #136 / #165 / #162 / #164 handoffs.
 
-## Current configured expansion — November 18, 2026
+## Historical configured expansion — November 18, 2026
 
-The tracked roster now has **55 sources**: the existing 46 plus the nine active entries
+The tracked roster then had **55 sources**: the existing 46 plus the nine active entries
 below. This section describes repository configuration and public adapter checks,
 not a production deployment receipt. xAI is listed as deferred, outside that count. The older dated sections below describe
 earlier snapshots and their counts/status must not be used as the current roster.

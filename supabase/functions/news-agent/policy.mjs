@@ -9,6 +9,7 @@ const RELEASE_ELIGIBILITY = [
 ].join("\n");
 
 const STORY_ELIGIBILITY = [
+  "Cover Apple, Google, Microsoft and Amazon products and material news about Google Cloud, Firebase, Firestore, Azure, .NET and AWS independently of AI. Explicit exception to routine build and patch exclusions: every confirmed public iOS release from Apple Developer, including point and security releases, qualifies. State availability and version without inventing features. Exclude betas and release candidates from this exception.",
   "STANDALONE NEWS ELIGIBILITY. Select a specific development that stands on its own. A scheduled milestone can qualify if it names a concrete event and its scope or date. A teaser promising a showcase, reveal or a new era without a concrete announcement is marketing and must be skipped.",
   "Skip publisher digests, monthly or annual roundups, lists of announcements and retrospective collections spanning multiple stories. Publishing the collection is not a new development, and an interesting detail buried in the collection does not make the roundup itself eligible. Select an individual development when it is available as a distinct story.",
   "Apply these exclusions before scoring importance or relevance. Concrete product announcements, reports of a specific game or mission, and an astronomy image focused on a specific subject can qualify on their own."

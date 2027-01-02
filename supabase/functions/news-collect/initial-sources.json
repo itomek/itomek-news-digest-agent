@@ -585,5 +585,141 @@
       "url": "https://earendil.com/posts/feed.atom",
       "label": "Earendil / Pi Announcements"
     }
+  },
+  {
+    "id": "apple_releases",
+    "adapter": "rss",
+    "config": {
+      "url": "https://developer.apple.com/news/releases/rss/",
+      "label": "Apple Developer Releases"
+    }
+  },
+  {
+    "id": "google_products",
+    "adapter": "rss",
+    "config": {
+      "url": "https://blog.google/rss/",
+      "label": "Google Products"
+    }
+  },
+  {
+    "id": "firestore_releases",
+    "adapter": "rss",
+    "config": {
+      "url": "https://docs.cloud.google.com/static/feeds/fs-release-notes.xml",
+      "label": "Firestore Release Notes"
+    }
+  },
+  {
+    "id": "microsoft_blog",
+    "adapter": "rss",
+    "config": {
+      "url": "https://blogs.microsoft.com/feed/",
+      "label": "Microsoft Blog"
+    }
+  },
+  {
+    "id": "azure_blog",
+    "adapter": "rss",
+    "config": {
+      "url": "https://azure.microsoft.com/en-us/blog/feed/",
+      "label": "Microsoft Azure"
+    }
+  },
+  {
+    "id": "aws_news",
+    "adapter": "rss",
+    "config": {
+      "url": "https://aws.amazon.com/about-aws/whats-new/recent/feed/",
+      "label": "AWS What's New"
+    }
+  },
+  {
+    "id": "willison_blog",
+    "adapter": "rss",
+    "config": {
+      "url": "https://simonwillison.net/atom/everything/",
+      "label": "Simon Willison"
+    }
+  },
+  {
+    "id": "interconnects",
+    "adapter": "rss",
+    "config": {
+      "url": "https://www.interconnects.ai/feed",
+      "label": "Interconnects"
+    }
+  },
+  {
+    "id": "google_cloud",
+    "adapter": "rss",
+    "config": {
+      "url": "https://cloudblog.withgoogle.com/rss/",
+      "label": "Google Cloud Blog"
+    }
+  },
+  {
+    "id": "amazon_news",
+    "adapter": "rss",
+    "config": {
+      "url": "https://www.aboutamazon.com/rss/feed.rss",
+      "label": "Amazon News"
+    }
+  },
+  {
+    "id": "bluesky_epoch",
+    "adapter": "bluesky",
+    "config": {
+      "actors": [
+        "epochai.bsky.social"
+      ],
+      "actorDids": {
+        "epochai.bsky.social": "did:plc:enqyiq55ungiw6isng5amift"
+      },
+      "terms": [
+        "model",
+        "benchmark",
+        "AI ",
+        "inference",
+        "agent",
+        "training",
+        "evaluation",
+        "LLM",
+        "open weights",
+        "reasoning",
+        "compute",
+        "dataset",
+        "scaling",
+        "research"
+      ]
+    }
+  },
+  {
+    "id": "bluesky_lambert",
+    "adapter": "bluesky",
+    "config": {
+      "actors": [
+        "natolambert.bsky.social"
+      ],
+      "actorDids": {
+        "natolambert.bsky.social": "did:plc:brkj2yocng7vtggmyujy4khq"
+      },
+      "terms": [
+        "model",
+        "benchmark",
+        "AI ",
+        "inference",
+        "agent",
+        "training",
+        "evaluation",
+        "LLM",
+        "open weights",
+        "reasoning",
+        "compute",
+        "dataset",
+        "scaling",
+        "research"
+      ]
+    }
   }
 ]

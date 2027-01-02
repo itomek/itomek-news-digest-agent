@@ -5,7 +5,7 @@
 // Callers MUST intersect this policy with configured allowedSourceHosts; this
 // module grants no network egress, follows no redirects and performs no I/O.
 // Native public originals retain their separate pinned-identity repost path.
-export const PRIMARY_SOURCE_POLICY_VERSION='2026-11-18.2';
+export const PRIMARY_SOURCE_POLICY_VERSION='2027-01-02.1';
 const ORIGINS=new Set([
  'api-docs.deepseek.com','openclaw.ai','earendil.com','blog.jetbrains.com','www.infoq.com','www.esa.int','spacenews.com','www.virgingalactic.com','x.ai',
  'ir.amd.com','rocm.blogs.amd.com','blogs.nvidia.com','openai.com',
@@ -39,12 +39,31 @@ export function isApprovedPrimarySourceUrl(raw){
   return /^\/blog\/[a-z0-9][a-z0-9-]*\/?$/.test(url.pathname);
  }
  if(url.hostname==='devblogs.microsoft.com')return /^\/(dotnet|visualstudio)(\/|$)/.test(url.pathname);
+ if(url.hostname==='developer.apple.com')return url.pathname.startsWith('/news/releases/');
+ if(url.hostname==='cloud.google.com')return url.pathname.startsWith('/blog/');
+ if(url.hostname==='docs.cloud.google.com')return url.pathname.startsWith('/firestore/docs/release-notes');
+ if(url.hostname==='blogs.microsoft.com')return url.pathname.startsWith('/blog/');
+ if(url.hostname==='azure.microsoft.com')return url.pathname.startsWith('/en-us/blog/');
+ if(url.hostname==='aws.amazon.com')return url.pathname.startsWith('/about-aws/whats-new/');
+ if(url.hostname==='www.aboutamazon.com')return url.pathname.startsWith('/news/');
+ if(url.hostname==='simonwillison.net')return url.pathname.startsWith('/');
+ if(url.hostname==='www.interconnects.ai')return url.pathname.startsWith('/p/');
  return ORIGINS.has(url.hostname);
 }
 
 // Friendly publisher identity for approved provenance only. This label does not
 // assert independent confirmation; callers retain the exact source-bound proof.
 const PUBLISHERS=Object.freeze({
+ 'developer.apple.com':'Apple',
+ 'cloud.google.com':'Google Cloud',
+ 'docs.cloud.google.com':'Google Cloud',
+ 'blogs.microsoft.com':'Microsoft',
+ 'azure.microsoft.com':'Microsoft Azure',
+ 'aws.amazon.com':'AWS',
+ 'www.aboutamazon.com':'Amazon',
+ 'simonwillison.net':'Simon Willison',
+ 'www.interconnects.ai':'Interconnects',
+
  'api-docs.deepseek.com':'DeepSeek','openclaw.ai':'OpenClaw','earendil.com':'Earendil','blog.jetbrains.com':'JetBrains','www.infoq.com':'InfoQ','www.esa.int':'ESA','spacenews.com':'SpaceNews','www.virgingalactic.com':'Virgin Galactic','x.ai':'xAI',
  'ir.amd.com':'AMD','rocm.blogs.amd.com':'AMD','blogs.nvidia.com':'NVIDIA',
  'openai.com':'OpenAI','www.anthropic.com':'Anthropic','blog.google':'Google',
